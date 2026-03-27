@@ -26,6 +26,7 @@ SUBDIRS = \
 	commands \
 	executor \
 	foreign \
+	graphql \
 	lib \
 	libpq \
 	main \

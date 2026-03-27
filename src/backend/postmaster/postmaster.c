@@ -93,6 +93,7 @@
 #include "access/xlog_internal.h"
 #include "access/xlogrecovery.h"
 #include "common/file_perm.h"
+#include "graphql/graphql.h"
 #include "common/pg_prng.h"
 #include "lib/ilist.h"
 #include "libpq/libpq.h"
@@ -587,6 +588,7 @@ PostmasterMain(int argc, char *argv[])
 	 * Options setup
 	 */
 	InitializeGUCOptions();
+	InitGraphQLPostmaster();
 
 	opterr = 1;
 
@@ -928,6 +930,7 @@ PostmasterMain(int argc, char *argv[])
 	 * before any modules had a chance to take the background worker slots.
 	 */
 	ApplyLauncherRegister();
+	GraphQLHTTPRegister();
 
 	/*
 	 * process any libraries that should be preloaded at postmaster start

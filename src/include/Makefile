@@ -28,6 +28,7 @@ SUBDIRS = \
 	executor \
 	fe_utils \
 	foreign \
+	graphql \
 	jit \
 	lib \
 	libpq \

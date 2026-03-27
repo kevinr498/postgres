@@ -96,6 +96,14 @@ install_headers(
 )
 
 install_headers(
+  'graphql/graphql.h',
+  'graphql/executor.h',
+  'graphql/parser.h',
+  'graphql/plan.h',
+  install_dir: dir_include_server / 'graphql',
+)
+
+install_headers(
   'c.h',
   'fmgr.h',
   'funcapi.h',

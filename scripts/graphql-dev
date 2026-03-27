@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEV_DIR="${ROOT_DIR}/.graphql-dev"
+RUNTIME_DIR="${DEV_DIR}/runtime"
+DATA_DIR="${DEV_DIR}/data"
+SOCK_DIR="${DEV_DIR}/socket"
+LOG_FILE="${DEV_DIR}/postgres.log"
+PID_FILE="${DATA_DIR}/postmaster.pid"
+
+PG_PORT="${PG_PORT:-55484}"
+GRAPHQL_HTTP_PORT="${GRAPHQL_HTTP_PORT:-8084}"
+GRAPHQL_HTTP_WORKERS="${GRAPHQL_HTTP_WORKERS:-1}"
+GRAPHQL_HTTP_HOST="${GRAPHQL_HTTP_HOST:-127.0.0.1}"
+PGUSER_NAME="${PGUSER_NAME:-postgres}"
+PGDATABASE_NAME="${PGDATABASE_NAME:-postgres}"
+
+BACKEND_BIN="${ROOT_DIR}/src/backend/postgres"
+INITDB_BIN="${ROOT_DIR}/src/bin/initdb/initdb"
+PG_CTL_BIN="${ROOT_DIR}/src/bin/pg_ctl/pg_ctl"
+PSQL_BIN="${ROOT_DIR}/src/bin/psql/psql"
+SOURCE_RUNTIME_BIN="${ROOT_DIR}/.codex-runtime/bin"
+SOURCE_RUNTIME_LIB="${ROOT_DIR}/.codex-runtime/lib"
+SOURCE_RUNTIME_SHARE="${ROOT_DIR}/.codex-runtime/share"
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") <command>
+
+Commands:
+  init     Prepare the local runtime and initialize a fresh dev cluster
+  start    Start the local GraphQL-enabled postgres dev cluster
+  stop     Stop the local dev cluster cleanly
+  restart  Restart the local dev cluster
+  reset    Remove the local dev cluster and runtime state
+  status   Show current cluster status and health info
+  psql     Open psql against the local dev cluster
+EOF
+}
+
+ensure_requirements() {
+  local path
+
+  for path in "$BACKEND_BIN" "$INITDB_BIN" "$PG_CTL_BIN" "$PSQL_BIN"; do
+    if [[ ! -x "$path" ]]; then
+      echo "missing required binary: $path" >&2
+      exit 1
+    fi
+  done
+  if [[ ! -e "$SOURCE_RUNTIME_LIB" || ! -e "$SOURCE_RUNTIME_SHARE" ]]; then
+    echo "missing runtime resources under ${ROOT_DIR}/.codex-runtime" >&2
+    exit 1
+  fi
+}
+
+prepare_runtime() {
+  ensure_requirements
+
+  mkdir -p "${RUNTIME_DIR}/bin" "${DEV_DIR}"
+  cp "$BACKEND_BIN" "${RUNTIME_DIR}/bin/postgres"
+  cp "$INITDB_BIN" "${RUNTIME_DIR}/bin/initdb"
+  cp "$PG_CTL_BIN" "${RUNTIME_DIR}/bin/pg_ctl"
+  cp "$PSQL_BIN" "${RUNTIME_DIR}/bin/psql"
+
+  rm -rf "${RUNTIME_DIR}/lib" "${RUNTIME_DIR}/share"
+  cp -R "$SOURCE_RUNTIME_LIB" "${RUNTIME_DIR}/lib"
+  cp -R "$SOURCE_RUNTIME_SHARE" "${RUNTIME_DIR}/share"
+}
+
+runtime_env() {
+  export DYLD_LIBRARY_PATH="${RUNTIME_DIR}/lib"
+  export PGHOST="${GRAPHQL_HTTP_HOST}"
+  export PGPORT="${PG_PORT}"
+  export PGUSER="${PGUSER_NAME}"
+  export PGDATABASE="${PGDATABASE_NAME}"
+}
+
+pg_ctl_cmd() {
+  runtime_env
+  "${RUNTIME_DIR}/bin/pg_ctl" -D "${DATA_DIR}" -p "${RUNTIME_DIR}/bin/postgres" "$@"
+}
+
+psql_cmd() {
+  runtime_env
+  "${RUNTIME_DIR}/bin/psql" "postgresql://${PGUSER_NAME}@${GRAPHQL_HTTP_HOST}:${PG_PORT}/${PGDATABASE_NAME}?sslmode=disable" "$@"
+}
+
+is_running() {
+  runtime_env
+  "${RUNTIME_DIR}/bin/pg_ctl" -D "${DATA_DIR}" status >/dev/null 2>&1
+}
+
+remove_stale_pidfile() {
+  if [[ -f "$PID_FILE" ]] && ! is_running; then
+    rm -f "$PID_FILE"
+  fi
+}
+
+cluster_opts() {
+  cat <<EOF
+-k ${SOCK_DIR} -p ${PG_PORT} -c listen_addresses=${GRAPHQL_HTTP_HOST} -c shared_memory_type=mmap -c dynamic_shared_memory_type=posix -c graphql.http_enabled=on -c graphql.http_port=${GRAPHQL_HTTP_PORT} -c graphql.http_database=${PGDATABASE_NAME} -c graphql.http_workers=${GRAPHQL_HTTP_WORKERS} -c graphql.http_listen_address=${GRAPHQL_HTTP_HOST}
+EOF
+}
+
+init_cluster() {
+  prepare_runtime
+  runtime_env
+
+  mkdir -p "${DEV_DIR}" "${SOCK_DIR}"
+  if [[ -f "${DATA_DIR}/PG_VERSION" ]]; then
+    echo "cluster already initialized at ${DATA_DIR}"
+    return
+  fi
+
+  rm -rf "${DATA_DIR}"
+  mkdir -p "${DATA_DIR}"
+  POSTGRES_INITDB_BACKEND="${RUNTIME_DIR}/bin/postgres" \
+    "${RUNTIME_DIR}/bin/initdb" -D "${DATA_DIR}" -A trust -U "${PGUSER_NAME}" --no-locale \
+    -c shared_memory_type=mmap \
+    -c dynamic_shared_memory_type=posix
+}
+
+start_cluster() {
+  init_cluster
+  remove_stale_pidfile
+
+  if is_running; then
+    echo "cluster already running"
+    return
+  fi
+
+  mkdir -p "${SOCK_DIR}"
+  : > "${LOG_FILE}"
+  pg_ctl_cmd -l "${LOG_FILE}" -o "$(cluster_opts)" -w -t 30 start
+  psql_cmd -At -c "select 1;" >/dev/null
+  echo "postgres ready on ${GRAPHQL_HTTP_HOST}:${PG_PORT}, graphql on http://${GRAPHQL_HTTP_HOST}:${GRAPHQL_HTTP_PORT}/postgres/graphql"
+}
+
+stop_cluster() {
+  prepare_runtime
+  runtime_env
+
+  if ! is_running; then
+    remove_stale_pidfile
+    echo "cluster is not running"
+    return
+  fi
+
+  if ! pg_ctl_cmd -w -t 20 stop -m fast; then
+    pg_ctl_cmd -w -t 10 stop -m immediate || true
+  fi
+  remove_stale_pidfile
+  echo "cluster stopped"
+}
+
+reset_cluster() {
+  stop_cluster || true
+  rm -rf "${DEV_DIR}"
+  echo "removed ${DEV_DIR}"
+}
+
+status_cluster() {
+  prepare_runtime
+  runtime_env
+
+  echo "runtime: ${RUNTIME_DIR}"
+  echo "data: ${DATA_DIR}"
+  echo "log: ${LOG_FILE}"
+  echo "db: postgresql://${PGUSER_NAME}@${GRAPHQL_HTTP_HOST}:${PG_PORT}/${PGDATABASE_NAME}?sslmode=disable"
+  echo "graphql: http://${GRAPHQL_HTTP_HOST}:${GRAPHQL_HTTP_PORT}/postgres/graphql"
+  if is_running; then
+    echo "status: running"
+    psql_cmd -At -c "select 1;" || true
+  else
+    echo "status: stopped"
+  fi
+}
+
+case "${1:-}" in
+  init)
+    init_cluster
+    ;;
+  start)
+    start_cluster
+    ;;
+  stop)
+    stop_cluster
+    ;;
+  restart)
+    stop_cluster || true
+    start_cluster
+    ;;
+  reset)
+    reset_cluster
+    ;;
+  status)
+    status_cluster
+    ;;
+  psql)
+    prepare_runtime
+    shift
+    psql_cmd "$@"
+    ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac

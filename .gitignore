@@ -1,7 +1,8 @@
 # This file contains ignores for build artifacts from standard builds.
 # Auxiliary files from local workflows, your preferred editor, etc. should
 # be ignored locally using $GIT_DIR/info/exclude or ~/.gitexclude.
-
+*.codex-runtime*
+*.graphql-dev*
 # Global excludes across all subdirectories
 *.o
 *.obj

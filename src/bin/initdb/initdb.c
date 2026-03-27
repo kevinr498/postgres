@@ -225,6 +225,7 @@ static bool authwarning = false;
  */
 static const char *const boot_options = "-F -c log_checkpoints=false";
 static const char *const backend_options = "--single -F -O -j -c search_path=pg_catalog -c exit_on_error=true -c log_checkpoints=false";
+static const char *const initdb_backend_env = "POSTGRES_INITDB_BACKEND";
 
 /* Additional switches to pass to backend (either boot or standalone) */
 static char *extra_options = "";
@@ -457,6 +458,21 @@ add_stringlist_item(_stringlist **listhead, const char *str)
 		for (oldentry = *listhead; oldentry->next; oldentry = oldentry->next)
 			 /* skip */ ;
 		oldentry->next = newentry;
+	}
+}
+
+static void
+append_extra_guc_options(PQExpBuffer cmd)
+{
+	_stringlist *gnames;
+	_stringlist *gvalues;
+
+	for (gnames = extra_guc_names, gvalues = extra_guc_values;
+		 gnames != NULL;
+		 gnames = gnames->next, gvalues = gvalues->next)
+	{
+		appendPQExpBuffer(cmd, " -c %s=", gnames->str);
+		appendShellString(cmd, gvalues->str);
 	}
 }
 
@@ -1633,6 +1649,7 @@ bootstrap_template1(void)
 	initPQExpBuffer(&cmd);
 
 	printfPQExpBuffer(&cmd, "\"%s\" --boot %s %s", backend_exec, boot_options, extra_options);
+	append_extra_guc_options(&cmd);
 	appendPQExpBuffer(&cmd, " -X %d", wal_segment_size_mb * (1024 * 1024));
 	if (data_checksums)
 		appendPQExpBufferStr(&cmd, " -k");
@@ -2671,9 +2688,19 @@ void
 setup_bin_paths(const char *argv0)
 {
 	int			ret;
+	const char *backend_override;
 
-	if ((ret = find_other_exec(argv0, "postgres", PG_BACKEND_VERSIONSTR,
-							   backend_exec)) < 0)
+	backend_override = getenv(initdb_backend_env);
+	if (backend_override != NULL && backend_override[0] != '\0')
+	{
+		strlcpy(backend_exec, backend_override, MAXPGPATH);
+		canonicalize_path(backend_exec);
+		if (validate_exec(backend_exec) != 0)
+			pg_fatal("backend override \"%s\" from %s is not an executable server binary",
+					 backend_exec, initdb_backend_env);
+	}
+	else if ((ret = find_other_exec(argv0, "postgres", PG_BACKEND_VERSIONSTR,
+									backend_exec)) < 0)
 	{
 		char		full_path[MAXPGPATH];
 
@@ -3134,8 +3161,10 @@ initialize_data_directory(void)
 	fflush(stdout);
 
 	initPQExpBuffer(&cmd);
-	printfPQExpBuffer(&cmd, "\"%s\" %s %s template1 >%s",
-					  backend_exec, backend_options, extra_options, DEVNULL);
+	printfPQExpBuffer(&cmd, "\"%s\" %s %s",
+					  backend_exec, backend_options, extra_options);
+	append_extra_guc_options(&cmd);
+	appendPQExpBuffer(&cmd, " template1 >%s", DEVNULL);
 
 	PG_CMD_OPEN(cmd.data);
 
