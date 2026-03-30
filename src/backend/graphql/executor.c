@@ -44,10 +44,12 @@
 #include "utils/datum.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "utils/jsonb.h"
 #include "utils/jsonfuncs.h"
 #include "portability/instr_time.h"
 #include "utils/lsyscache.h"
+#include "utils/snapmgr.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
 #include "utils/plancache.h"
@@ -184,6 +186,12 @@ typedef struct GraphQLProjection
 	int			capacity;
 } GraphQLProjection;
 
+typedef struct GraphQLRelationshipMatchEntry
+{
+	char	   *key_text;
+	GraphQLExecRelationshipValue *relationship;
+} GraphQLRelationshipMatchEntry;
+
 static GraphQLExecNodeResult *execute_root_node(const GraphQLPlanNode *node,
 												const GraphQLSchema *schema,
 												MemoryContext mcxt,
@@ -217,6 +225,12 @@ static GraphQLReadPlanCacheEntry *graphql_read_plan_cache_store(Oid roleid,
 																const char *shape_text,
 																CachedPlanSource *plansource);
 static Jsonb *graphql_copy_jsonb(Jsonb *source, MemoryContext mcxt);
+static bool graphql_query_is_response_cacheable(const GraphQLCompiledQuery *query);
+static bool graphql_result_fits_response_cache(Jsonb *result, int64 top_level_rows);
+static Jsonb *graphql_execute_compiled_query_internal(const GraphQLCompiledQuery *query,
+													  MemoryContext mcxt,
+													  int64 *top_level_rows,
+													  char **error_message);
 static GraphQLCompiledQuery *clone_compiled_query(const GraphQLCompiledQuery *source,
 												  MemoryContext mcxt);
 static GraphQLPlanNode *clone_plan_node(const GraphQLPlanNode *source,
@@ -250,6 +264,10 @@ static void add_projection_column(GraphQLProjection *projection,
 static char *build_object_join_key(GraphQLExecObject *object,
 								   const AttrNumber *attnums,
 								   int nattnums);
+static int compare_relationship_match_entries(const void *a, const void *b);
+static GraphQLExecRelationshipValue *find_relationship_match(GraphQLRelationshipMatchEntry *entries,
+															 int nentries,
+															 const char *key_text);
 static char *trim_in_place(char *value);
 static bool split_row_filter_clauses(const char *predicate,
 									 List **clauses,
@@ -325,6 +343,17 @@ static Node *build_join_parent_quals(ParseState *pstate,
 									 int njoin_parents,
 									 GraphQLParamBuildState *param_state,
 									 char **error_message);
+static List *build_query_order_clause(ParseState *pstate,
+									  Oid relid,
+									  GraphQLValue *order_by_value,
+									  List **targetlist,
+									  char **error_message);
+static Node *build_query_limit_clause(ParseState *pstate,
+									  GraphQLValue *value,
+									  GraphQLParamBuildState *param_state,
+									  ParseExprKind expr_kind,
+									  const char *construct_name,
+									  char **error_message);
 static Expr *build_attnum_equality_clause(ParseState *pstate,
 										  ParseNamespaceItem *nsitem,
 										  Oid relid,
@@ -350,6 +379,9 @@ static void sort_exec_objects_by_identity(Oid relid,
 										  GraphQLExecObject **objects,
 										  int nobjects,
 										  MemoryContext mcxt);
+static void release_exec_object_transients(GraphQLExecObject *object);
+static void release_exec_object_transients_array(GraphQLExecObject **objects,
+												 int nobjects);
 static void append_jsonb_exec_object(JsonbInState *state,
 									 GraphQLExecObject *object);
 static void append_jsonb_exec_result(JsonbInState *state,
@@ -361,6 +393,9 @@ static Jsonb *build_introspection_root_json(const GraphQLPlanNode *node,
 											const GraphQLSchema *schema,
 											MemoryContext mcxt,
 											char **error_message);
+static Jsonb *execute_aggregate_node(const GraphQLPlanNode *node,
+									 MemoryContext mcxt,
+									 char **error_message);
 static Jsonb *execute_mutation_node(const GraphQLPlanNode *node,
 									const GraphQLSchema *schema,
 									MemoryContext mcxt,
@@ -477,6 +512,9 @@ static Jsonb *build_directives_json(List *selection_set, MemoryContext mcxt);
 static bool is_synthetic_mutation_response_type(const GraphQLSchema *schema,
 												const char *type_name,
 												GraphQLTypeInfo **base_type_out);
+static bool is_synthetic_aggregate_type(const GraphQLSchema *schema,
+										const char *type_name,
+										GraphQLTypeInfo **base_type_out);
 static void jsonb_put_key(JsonbInState *state, const char *key);
 static void jsonb_put_null(JsonbInState *state);
 static void jsonb_put_bool(JsonbInState *state, bool value);
@@ -497,6 +535,7 @@ static void append_field_descriptor(JsonbInState *state,
 									List *selection_set,
 									const char *field_name,
 									const char *type_name,
+									const char *description,
 									bool not_null,
 									MemoryContext mcxt);
 static void append_input_value_descriptor(JsonbInState *state,
@@ -504,9 +543,22 @@ static void append_input_value_descriptor(JsonbInState *state,
 										  List *selection_set,
 										  const char *field_name,
 										  const char *type_name,
+										  const char *description,
 										  bool not_null,
 										  const char *default_value,
 										  MemoryContext mcxt);
+static const char *graphql_type_description(const GraphQLSchema *schema,
+											const char *type_name);
+static const char *graphql_builtin_scalar_description(const char *type_name);
+static const char *graphql_directive_description(const char *directive_name);
+static const char *graphql_directive_arg_description(const char *directive_name,
+													 const char *arg_name);
+static const char *graphql_root_field_description(const char *root_type_name,
+												  const char *field_name);
+static const char *graphql_mutation_arg_description(const char *field_name,
+													const char *arg_name);
+static const char *graphql_query_arg_description(const char *field_name,
+												 const char *arg_name);
 static GraphQLValue *graphql_value_from_jsonb_container(JsonbContainer *container,
 														MemoryContext mcxt);
 static GraphQLValue *graphql_value_from_jsonb_value(JsonbValue *jbv,
@@ -704,6 +756,24 @@ graphql_append_plan_shape(StringInfo buf,
 	{
 		appendStringInfoString(buf, "mw=");
 		graphql_append_value_shape(buf, node->mutation_where);
+		appendStringInfoChar(buf, '|');
+	}
+	if (node->query_order_by != NULL)
+	{
+		appendStringInfoString(buf, "ob=");
+		graphql_append_value_shape(buf, node->query_order_by);
+		appendStringInfoChar(buf, '|');
+	}
+	if (node->query_limit != NULL)
+	{
+		appendStringInfoString(buf, "lim=");
+		graphql_append_value_shape(buf, node->query_limit);
+		appendStringInfoChar(buf, '|');
+	}
+	if (node->query_offset != NULL)
+	{
+		appendStringInfoString(buf, "off=");
+		graphql_append_value_shape(buf, node->query_offset);
 		appendStringInfoChar(buf, '|');
 	}
 	for (i = 0; i < njoin_key_attnums; i++)
@@ -1067,6 +1137,9 @@ clone_plan_node(const GraphQLPlanNode *source, MemoryContext mcxt)
 	copy->mutation_objects = clone_graphql_value(source->mutation_objects, mcxt);
 	copy->mutation_where = clone_graphql_value(source->mutation_where, mcxt);
 	copy->mutation_set = clone_graphql_value(source->mutation_set, mcxt);
+	copy->query_order_by = clone_graphql_value(source->query_order_by, mcxt);
+	copy->query_limit = clone_graphql_value(source->query_limit, mcxt);
+	copy->query_offset = clone_graphql_value(source->query_offset, mcxt);
 	copy->children = NIL;
 	copy->introspection_fields = source->introspection_fields;
 
@@ -1109,13 +1182,13 @@ GraphQLExecuteRequest(const char *query_text,
 	GraphQLDocument *document;
 	GraphQLCompiledQuery *query;
 	GraphQLCompileCacheEntry *compile_entry = NULL;
-	GraphQLResponseCacheEntry *response_entry = NULL;
 	GraphQLValue *variables = NULL;
 	Jsonb	   *result;
+	GraphQLResponseCacheEntry *response_entry = NULL;
 	char	   *local_error = NULL;
-	bool		cacheable_response = false;
-	bool		response_cache_hit = false;
 	bool		compile_cache_hit = false;
+	bool		response_cacheable = false;
+	int64		top_level_rows = 0;
 	instr_time	total_start;
 	instr_time	execute_start;
 	instr_time	execute_elapsed;
@@ -1132,39 +1205,10 @@ GraphQLExecuteRequest(const char *query_text,
 									   ALLOCSET_DEFAULT_SIZES);
 	oldcxt = MemoryContextSwitchTo(query_mcxt);
 
+	AcceptInvalidationMessages();
+	InvalidateCatalogSnapshot();
 	schema = GetGraphQLSchemaSnapshot(roleid);
 	graphql_exec_ensure_caches(schema->generation);
-	cacheable_response = (variables_json == NULL || *variables_json == '\0');
-
-	if (cacheable_response)
-	{
-		response_entry = graphql_response_cache_lookup(roleid, schema->generation,
-													  query_text, operation_name);
-		if (response_entry != NULL)
-		{
-			GraphQLResponseCacheHits++;
-			response_cache_hit = true;
-			MemoryContextSwitchTo(oldcxt);
-			result = graphql_copy_jsonb(response_entry->result, mcxt);
-			MemoryContextDelete(query_mcxt);
-			if (GraphQLLogPerfStats)
-			{
-				INSTR_TIME_SET_CURRENT(total_elapsed);
-				INSTR_TIME_SUBTRACT(total_elapsed, total_start);
-				ereport(LOG,
-						(errmsg("graphql perf response_cache=hit compile_cache=skip total_ms=%.3f cache_hits=%llu/%llu response_hits=%llu/%llu",
-								INSTR_TIME_GET_MILLISEC(total_elapsed),
-								(unsigned long long) GraphQLCompileCacheHits,
-								(unsigned long long) GraphQLCompileCacheMisses,
-								(unsigned long long) GraphQLResponseCacheHits,
-								(unsigned long long) GraphQLResponseCacheMisses)));
-			}
-			if (error_message != NULL)
-				*error_message = NULL;
-			return result;
-		}
-		GraphQLResponseCacheMisses++;
-	}
 
 	compile_entry = graphql_compile_cache_lookup(roleid, schema->generation,
 												 query_text, operation_name);
@@ -1234,8 +1278,42 @@ GraphQLExecuteRequest(const char *query_text,
 		return NULL;
 	}
 
+	response_cacheable = GraphQLResponseCacheEnabled &&
+		(variables_json == NULL || *variables_json == '\0') &&
+		graphql_query_is_response_cacheable(query);
+	if (response_cacheable)
+	{
+		response_entry = graphql_response_cache_lookup(roleid, schema->generation,
+													   query_text, operation_name);
+		if (response_entry != NULL)
+		{
+			GraphQLResponseCacheHits++;
+			result = graphql_copy_jsonb(response_entry->result, mcxt);
+			MemoryContextSwitchTo(oldcxt);
+			if (GraphQLLogPerfStats)
+			{
+				INSTR_TIME_SET_CURRENT(total_elapsed);
+				INSTR_TIME_SUBTRACT(total_elapsed, total_start);
+				ereport(LOG,
+						(errmsg("graphql perf response_cache=hit compile_cache=%s execute_ms=0.000 total_ms=%.3f cache_hits=%llu/%llu response_hits=%llu/%llu",
+								compile_cache_hit ? "hit" : "miss",
+								INSTR_TIME_GET_MILLISEC(total_elapsed),
+								(unsigned long long) GraphQLCompileCacheHits,
+								(unsigned long long) GraphQLCompileCacheMisses,
+								(unsigned long long) GraphQLResponseCacheHits,
+								(unsigned long long) GraphQLResponseCacheMisses)));
+			}
+			if (error_message != NULL)
+				*error_message = NULL;
+			MemoryContextDelete(query_mcxt);
+			return result;
+		}
+		GraphQLResponseCacheMisses++;
+	}
+
 	INSTR_TIME_SET_CURRENT(execute_start);
-	result = GraphQLExecuteCompiledQuery(query, mcxt, &local_error);
+	result = graphql_execute_compiled_query_internal(query, mcxt, &top_level_rows,
+													 &local_error);
 	INSTR_TIME_SET_CURRENT(execute_elapsed);
 	INSTR_TIME_SUBTRACT(execute_elapsed, execute_start);
 	MemoryContextSwitchTo(oldcxt);
@@ -1247,17 +1325,17 @@ GraphQLExecuteRequest(const char *query_text,
 		return NULL;
 	}
 
-	if (cacheable_response && query->operation_type == GRAPHQL_OP_QUERY)
-		graphql_response_cache_store(roleid, schema->generation,
-									 query_text, operation_name, result);
+	if (response_cacheable &&
+		graphql_result_fits_response_cache(result, top_level_rows))
+		graphql_response_cache_store(roleid, schema->generation, query_text,
+									 operation_name, result);
 
 	if (GraphQLLogPerfStats)
 	{
 		INSTR_TIME_SET_CURRENT(total_elapsed);
 		INSTR_TIME_SUBTRACT(total_elapsed, total_start);
 		ereport(LOG,
-				(errmsg("graphql perf response_cache=%s compile_cache=%s execute_ms=%.3f total_ms=%.3f cache_hits=%llu/%llu response_hits=%llu/%llu",
-						response_cache_hit ? "hit" : "miss",
+				(errmsg("graphql perf response_cache=disabled compile_cache=%s execute_ms=%.3f total_ms=%.3f cache_hits=%llu/%llu response_hits=%llu/%llu",
 						compile_cache_hit ? "hit" : "miss",
 						INSTR_TIME_GET_MILLISEC(execute_elapsed),
 						INSTR_TIME_GET_MILLISEC(total_elapsed),
@@ -1271,6 +1349,48 @@ GraphQLExecuteRequest(const char *query_text,
 		*error_message = NULL;
 	MemoryContextDelete(query_mcxt);
 	return result;
+}
+
+static bool
+graphql_query_is_response_cacheable(const GraphQLCompiledQuery *query)
+{
+	ListCell   *lc;
+
+	if (query == NULL)
+		return false;
+	if (query->operation_type == GRAPHQL_OP_SUBSCRIPTION)
+		return false;
+
+	foreach(lc, query->roots)
+	{
+		GraphQLPlanNode *node = lfirst(lc);
+
+		if (node->kind == GRAPHQL_PLAN_MUTATION_INSERT ||
+			node->kind == GRAPHQL_PLAN_MUTATION_UPDATE ||
+			node->kind == GRAPHQL_PLAN_MUTATION_DELETE)
+			return false;
+	}
+
+	return true;
+}
+
+static bool
+graphql_result_fits_response_cache(Jsonb *result, int64 top_level_rows)
+{
+	Size		result_bytes;
+
+	if (result == NULL)
+		return false;
+	if (GraphQLResponseCacheMaxRows > 0 &&
+		top_level_rows > GraphQLResponseCacheMaxRows)
+		return false;
+
+	result_bytes = VARSIZE_ANY(result);
+	if (GraphQLResponseCacheMaxBytes > 0 &&
+		result_bytes > (Size) GraphQLResponseCacheMaxBytes)
+		return false;
+
+	return true;
 }
 
 Jsonb *
@@ -1288,11 +1408,23 @@ GraphQLExecuteCompiledQuery(const GraphQLCompiledQuery *query,
 							MemoryContext mcxt,
 							char **error_message)
 {
+	return graphql_execute_compiled_query_internal(query, mcxt, NULL,
+												   error_message);
+}
+
+static Jsonb *
+graphql_execute_compiled_query_internal(const GraphQLCompiledQuery *query,
+										 MemoryContext mcxt,
+										 int64 *top_level_rows,
+										 char **error_message)
+{
 	JsonbInState state;
 	ListCell   *lc;
 
 	Assert(query != NULL);
 	Assert(mcxt != NULL);
+	if (top_level_rows != NULL)
+		*top_level_rows = 0;
 
 	memset(&state, 0, sizeof(state));
 	state.outcontext = mcxt;
@@ -1314,6 +1446,13 @@ GraphQLExecuteCompiledQuery(const GraphQLCompiledQuery *query,
 		key.val.string.len = strlen(result->field_name);
 		pushJsonbValue(&state, WJB_KEY, &key);
 		append_jsonb_exec_result(&state, result);
+		if (top_level_rows != NULL)
+		{
+			if (result->is_array)
+				*top_level_rows += result->nobjects;
+			else
+				*top_level_rows += 1;
+		}
 	}
 
 	pushJsonbValue(&state, WJB_END_OBJECT, NULL);
@@ -1358,6 +1497,16 @@ execute_root_node(const GraphQLPlanNode *node,
 		return result;
 	}
 
+	if (node->kind == GRAPHQL_PLAN_AGGREGATE)
+	{
+		result->is_array = false;
+		result->is_json_value = true;
+		result->json_value = execute_aggregate_node(node, mcxt, error_message);
+		if (result->json_value == NULL && error_message != NULL && *error_message != NULL)
+			return NULL;
+		return result;
+	}
+
 	result->is_array = true;
 	result->objects = execute_node_rows_planned(node, &result->nobjects,
 												false, NULL, 0, NULL, 0,
@@ -1366,6 +1515,44 @@ execute_root_node(const GraphQLPlanNode *node,
 		error_message != NULL && *error_message != NULL)
 		return NULL;
 	return result;
+}
+
+static Jsonb *
+execute_aggregate_node(const GraphQLPlanNode *node,
+					   MemoryContext mcxt,
+					   char **error_message)
+{
+	int			nobjects = 0;
+	JsonbInState state;
+	ListCell   *lc;
+
+	(void) execute_node_rows_planned(node, &nobjects, false, NULL, 0, NULL, 0,
+									 mcxt, error_message);
+	if (error_message != NULL && *error_message != NULL)
+		return NULL;
+
+	memset(&state, 0, sizeof(state));
+	state.outcontext = mcxt;
+	pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	foreach(lc, node->introspection_fields)
+	{
+		GraphQLField *field = lfirst(lc);
+
+		jsonb_put_key(&state, field->alias ? field->alias : field->name);
+		if (strcmp(field->name, "count") == 0)
+		{
+			JsonbValue numv;
+
+			numv.type = jbvNumeric;
+			numv.val.numeric = DatumGetNumeric(DirectFunctionCall1(int8_numeric,
+																 Int64GetDatum((int64) nobjects)));
+			pushJsonbValue(&state, WJB_VALUE, &numv);
+		}
+		else
+			jsonb_put_null(&state);
+	}
+	pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+	return JsonbValueToJsonb(state.result);
 }
 
 static GraphQLExecObject **
@@ -1412,7 +1599,6 @@ execute_node_rows_planned(const GraphQLPlanNode *node,
 	graphql_append_plan_shape(&shape_buf, node, include_join_key,
 							  join_key_attnums, njoin_key_attnums,
 							  njoin_parents);
-
 	build_projection(node, include_join_key, join_key_attnums, njoin_key_attnums,
 					 &projection, mcxt);
 	if (projection.ncolumns == 0)
@@ -1501,6 +1687,44 @@ execute_node_rows_planned(const GraphQLPlanNode *node,
 	query->hasWindowFuncs = pstate->p_hasWindowFuncs;
 	query->hasTargetSRFs = pstate->p_hasTargetSRFs;
 	query->hasAggs = pstate->p_hasAggs;
+	if (node->query_order_by != NULL)
+		query->sortClause = build_query_order_clause(pstate, node->relid,
+													 node->query_order_by,
+													 &query->targetList,
+													 error_message);
+	if (query->sortClause == NIL && node->query_order_by != NULL &&
+		error_message != NULL && *error_message != NULL)
+	{
+		free_parsestate(pstate);
+		table_close(rel, AccessShareLock);
+		return NULL;
+	}
+	if (node->query_offset != NULL)
+		query->limitOffset = build_query_limit_clause(pstate, node->query_offset,
+													  &param_state,
+													  EXPR_KIND_OFFSET,
+													  "OFFSET",
+													  error_message);
+	if (node->query_offset != NULL && query->limitOffset == NULL &&
+		error_message != NULL && *error_message != NULL)
+	{
+		free_parsestate(pstate);
+		table_close(rel, AccessShareLock);
+		return NULL;
+	}
+	if (node->query_limit != NULL)
+		query->limitCount = build_query_limit_clause(pstate, node->query_limit,
+													 &param_state,
+													 EXPR_KIND_LIMIT,
+													 "LIMIT",
+													 error_message);
+	if (node->query_limit != NULL && query->limitCount == NULL &&
+		error_message != NULL && *error_message != NULL)
+	{
+		free_parsestate(pstate);
+		table_close(rel, AccessShareLock);
+		return NULL;
+	}
 	assign_query_collations(pstate, query);
 
 	paramLI = graphql_build_param_list(&param_state);
@@ -1578,7 +1802,6 @@ execute_node_rows_planned(const GraphQLPlanNode *node,
 								 paramLI,
 								 NULL,
 								 0);
-
 	ExecutorStart(query_desc, 0);
 	ExecutorRun(query_desc, ForwardScanDirection, 0);
 	ExecutorFinish(query_desc);
@@ -1645,7 +1868,7 @@ execute_node_rows_planned(const GraphQLPlanNode *node,
 				continue;
 
 			object->relationships[rel_idx].field_name =
-				MemoryContextStrdup(mcxt, child->response_name);
+				child->response_name;
 			object->relationships[rel_idx].is_array = child->is_array;
 			rel_idx++;
 		}
@@ -1672,7 +1895,8 @@ execute_node_rows_planned(const GraphQLPlanNode *node,
 	tuplestore_end(tstore);
 	free_parsestate(pstate);
 	table_close(rel, AccessShareLock);
-	sort_exec_objects_by_identity(node->relid, objects, *nobjects, mcxt);
+	if (node->query_order_by == NULL)
+		sort_exec_objects_by_identity(node->relid, objects, *nobjects, mcxt);
 
 	foreach(lc, node->children)
 	{
@@ -1682,7 +1906,7 @@ execute_node_rows_planned(const GraphQLPlanNode *node,
 			!hydrate_relationships(objects, *nobjects, child, mcxt, error_message))
 			return NULL;
 	}
-
+	release_exec_object_transients_array(objects, *nobjects);
 	return objects;
 }
 
@@ -1981,6 +2205,8 @@ hydrate_relationships(GraphQLExecObject **parents, int nparents,
 					  char **error_message)
 {
 	GraphQLExecObject **children;
+	GraphQLRelationshipMatchEntry *entries = NULL;
+	int			nentries = 0;
 	int			nchildren = 0;
 	int			i;
 
@@ -1995,43 +2221,189 @@ hydrate_relationships(GraphQLExecObject **parents, int nparents,
 		return false;
 	sort_exec_objects_by_identity(node->relid, children, nchildren, mcxt);
 
+	entries = MemoryContextAlloc(mcxt,
+								 sizeof(GraphQLRelationshipMatchEntry) * nparents);
+	for (i = 0; i < nparents; i++)
+	{
+		GraphQLExecRelationshipValue *relationship;
+		char	   *parent_key_text;
+
+		relationship = find_exec_relationship(parents[i], node->response_name);
+		if (relationship == NULL)
+			continue;
+
+		parent_key_text = build_object_join_key(parents[i], node->source_keys,
+												node->nkeys);
+		if (parent_key_text == NULL)
+			continue;
+
+		entries[nentries].key_text = parent_key_text;
+		entries[nentries].relationship = relationship;
+		nentries++;
+	}
+
+	if (nentries > 1)
+		qsort(entries, nentries, sizeof(GraphQLRelationshipMatchEntry),
+			  compare_relationship_match_entries);
+
 	for (i = 0; i < nchildren; i++)
 	{
 		GraphQLExecObject *child = children[i];
-		int			p;
+		GraphQLExecRelationshipValue *relationship;
 
-		for (p = 0; p < nparents; p++)
+		if (child->join_key_text == NULL)
+			continue;
+
+		relationship = find_relationship_match(entries, nentries,
+											   child->join_key_text);
+		if (relationship != NULL)
 		{
-			GraphQLExecRelationshipValue *relationship;
-			char	   *parent_key_text;
-			int			newcount;
+			int			newcount = relationship->nitems + 1;
 
-			relationship = find_exec_relationship(parents[p], node->response_name);
-
-			if (relationship == NULL)
-				continue;
-			if (child->join_key_text == NULL)
-				continue;
-
-			parent_key_text = build_object_join_key(parents[p], node->source_keys, node->nkeys);
-			if (parent_key_text == NULL)
-				continue;
-			if (strcmp(parent_key_text, child->join_key_text) != 0)
-				continue;
-
-			newcount = relationship->nitems + 1;
 			relationship->items = (GraphQLExecObject **)
 				(relationship->items == NULL
 				 ? MemoryContextAlloc(mcxt, sizeof(GraphQLExecObject *) * newcount)
 				 : repalloc(relationship->items, sizeof(GraphQLExecObject *) * newcount));
 			relationship->items[relationship->nitems] = child;
 			relationship->nitems = newcount;
-			if (!node->is_array)
-				break;
 		}
 	}
 
 	return true;
+}
+
+static List *
+build_query_order_clause(ParseState *pstate,
+						 Oid relid,
+						 GraphQLValue *order_by_value,
+						 List **targetlist,
+						 char **error_message)
+{
+	List	   *sortlist = NIL;
+	List	   *items = NIL;
+	ListCell   *lc;
+	ParseNamespaceItem *nsitem = linitial_node(ParseNamespaceItem, pstate->p_namespace);
+	GraphQLTypeInfo *typeInfo = find_type_by_relid_local(GetGraphQLSchemaSnapshot(GetUserId()),
+													 relid);
+
+	if (order_by_value == NULL)
+		return NIL;
+	if (typeInfo == NULL)
+	{
+		if (error_message != NULL)
+			*error_message = pstrdup("GraphQL execution error: relation metadata is missing for order_by");
+		return NIL;
+	}
+
+	items = (order_by_value->kind == GRAPHQL_VALUE_LIST)
+		? order_by_value->items
+		: list_make1(order_by_value);
+
+	foreach(lc, items)
+	{
+		GraphQLValue *item = lfirst(lc);
+		ListCell   *field_lc;
+
+		if (item == NULL || item->kind != GRAPHQL_VALUE_OBJECT)
+		{
+			if (error_message != NULL)
+				*error_message = pstrdup("GraphQL execution error: order_by must be an object or list of objects");
+			return NIL;
+		}
+
+		foreach(field_lc, item->items)
+		{
+			GraphQLObjectField *field = lfirst(field_lc);
+			GraphQLColumnInfo *column = find_column_by_name_local(typeInfo, field->name);
+			SortBy	   *sortby;
+			Var		   *var;
+			TargetEntry *tle;
+			const char *direction_name;
+
+			if (column == NULL)
+			{
+				if (error_message != NULL)
+					*error_message = psprintf("GraphQL execution error: order_by field \"%s\" does not exist", field->name);
+				return NIL;
+			}
+			if (field->value == NULL ||
+				(field->value->kind != GRAPHQL_VALUE_ENUM &&
+				 field->value->kind != GRAPHQL_VALUE_STRING))
+			{
+				if (error_message != NULL)
+					*error_message = psprintf("GraphQL execution error: order_by field \"%s\" must use a direction enum", field->name);
+				return NIL;
+			}
+
+			direction_name = field->value->string_value;
+			sortby = makeNode(SortBy);
+			var = makeVar(nsitem->p_rtindex,
+						  column->attnum,
+						  column->type_id,
+						  -1,
+						  get_typcollation(column->type_id),
+						  0);
+			markVarForSelectPriv(pstate, var);
+			tle = makeTargetEntry((Expr *) var,
+								  (AttrNumber) (list_length(*targetlist) + 1),
+								  pstrdup(field->name),
+								  true);
+			*targetlist = lappend(*targetlist, tle);
+			sortby->node = (Node *) tle;
+			sortby->useOp = NIL;
+			sortby->location = -1;
+
+			if (strcmp(direction_name, "DESC") == 0)
+			{
+				sortby->sortby_dir = SORTBY_DESC;
+				sortby->sortby_nulls = SORTBY_NULLS_DEFAULT;
+			}
+			else if (strcmp(direction_name, "ASC_NULLS_LAST") == 0)
+			{
+				sortby->sortby_dir = SORTBY_ASC;
+				sortby->sortby_nulls = SORTBY_NULLS_LAST;
+			}
+			else if (strcmp(direction_name, "DESC_NULLS_FIRST") == 0)
+			{
+				sortby->sortby_dir = SORTBY_DESC;
+				sortby->sortby_nulls = SORTBY_NULLS_FIRST;
+			}
+			else
+			{
+				sortby->sortby_dir = SORTBY_ASC;
+				sortby->sortby_nulls = SORTBY_NULLS_DEFAULT;
+			}
+
+			sortlist = addTargetToSortList(pstate, tle, sortlist, *targetlist, sortby);
+		}
+	}
+
+	return sortlist;
+}
+
+static Node *
+build_query_limit_clause(ParseState *pstate,
+						 GraphQLValue *value,
+						 GraphQLParamBuildState *param_state,
+						 ParseExprKind expr_kind,
+						 const char *construct_name,
+						 char **error_message)
+{
+	Node	   *raw = NULL;
+
+	if (value == NULL)
+		return NULL;
+
+	if (value->kind == GRAPHQL_VALUE_VARIABLE)
+		raw = (Node *) graphql_make_param(param_state, INT8OID, (Datum) 0, true);
+	else
+		raw = build_graphql_raw_value_node(value, CurrentMemoryContext, error_message);
+
+	if (raw == NULL)
+		return NULL;
+
+	return transformLimitClause(pstate, raw, expr_kind, construct_name,
+								LIMIT_OPTION_COUNT);
 }
 
 static void
@@ -2043,6 +2415,11 @@ build_projection(const GraphQLPlanNode *node,
 				 MemoryContext mcxt)
 {
 	ListCell   *lc;
+	GraphQLTypeInfo *typeInfo = NULL;
+
+	if (node->kind == GRAPHQL_PLAN_AGGREGATE)
+		typeInfo = find_type_by_relid_local(GetGraphQLSchemaSnapshot(GetUserId()),
+											node->relid);
 
 	foreach(lc, node->children)
 	{
@@ -2051,6 +2428,17 @@ build_projection(const GraphQLPlanNode *node,
 		if (child->kind == GRAPHQL_PLAN_COLUMN)
 			add_projection_column(projection, node->relid, child->attnum,
 								  child->response_name, true, mcxt);
+	}
+
+	if (projection->ncolumns == 0 &&
+		node->kind == GRAPHQL_PLAN_AGGREGATE &&
+		typeInfo != NULL &&
+		typeInfo->columns != NIL)
+	{
+		GraphQLColumnInfo *column = linitial_node(GraphQLColumnInfo, typeInfo->columns);
+
+		add_projection_column(projection, node->relid, column->attnum,
+							  NULL, false, mcxt);
 	}
 
 	foreach(lc, node->children)
@@ -2086,21 +2474,12 @@ build_row_filter_quals_param(ParseState *pstate,
 	List	   *clauses = NIL;
 	ListCell   *lc;
 	Node	   *quals = NULL;
-	MemoryContext oldcxt;
-	MemoryContext mcxt;
 
 	if (node->row_filter == NULL || *node->row_filter == '\0')
 		return NULL;
 
-	mcxt = AllocSetContextCreate(CurrentMemoryContext,
-								 "GraphQL row filter quals",
-								 ALLOCSET_SMALL_SIZES);
-	oldcxt = MemoryContextSwitchTo(mcxt);
-
-	if (!split_row_filter_clauses(node->row_filter, &clauses, mcxt))
+	if (!split_row_filter_clauses(node->row_filter, &clauses, CurrentMemoryContext))
 	{
-		MemoryContextSwitchTo(oldcxt);
-		MemoryContextDelete(mcxt);
 		if (error_message != NULL)
 			*error_message = psprintf("GraphQL execution error: unsupported row filter syntax on relation \"%s\"",
 									  get_rel_name(node->relid));
@@ -2123,8 +2502,6 @@ build_row_filter_quals_param(ParseState *pstate,
 
 		if (eq == NULL)
 		{
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(mcxt);
 			if (error_message != NULL)
 				*error_message = psprintf("GraphQL execution error: unsupported row filter clause \"%s\"",
 										  clause);
@@ -2137,8 +2514,6 @@ build_row_filter_quals_param(ParseState *pstate,
 		attnum = get_attnum(node->relid, lhs);
 		if (attnum == InvalidAttrNumber)
 		{
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(mcxt);
 			if (error_message != NULL)
 				*error_message = psprintf("GraphQL execution error: row filter column \"%s\" does not exist on relation \"%s\"",
 										  lhs, get_rel_name(node->relid));
@@ -2147,11 +2522,7 @@ build_row_filter_quals_param(ParseState *pstate,
 
 		rhs_value = resolve_row_filter_rhs(rhs, error_message);
 		if (rhs_value == NULL)
-		{
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(mcxt);
 			return NULL;
-		}
 
 		type_id = get_atttype(node->relid, attnum);
 		getTypeInputInfo(type_id, &typinput, &typioparam);
@@ -2161,16 +2532,9 @@ build_row_filter_quals_param(ParseState *pstate,
 															 type_id, type_id, false),
 										 value, false, param_state, error_message);
 		if (expr == NULL)
-		{
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(mcxt);
 			return NULL;
-		}
 		quals = make_and_qual(quals, (Node *) expr);
 	}
-
-	MemoryContextSwitchTo(oldcxt);
-	MemoryContextDelete(mcxt);
 	return quals;
 }
 
@@ -2183,21 +2547,12 @@ build_row_filter_quals(ParseState *pstate,
 	List	   *clauses = NIL;
 	ListCell   *lc;
 	Node	   *quals = NULL;
-	MemoryContext oldcxt;
-	MemoryContext mcxt;
 
 	if (node->row_filter == NULL || *node->row_filter == '\0')
 		return NULL;
 
-	mcxt = AllocSetContextCreate(CurrentMemoryContext,
-								 "GraphQL row filter quals",
-								 ALLOCSET_SMALL_SIZES);
-	oldcxt = MemoryContextSwitchTo(mcxt);
-
-	if (!split_row_filter_clauses(node->row_filter, &clauses, mcxt))
+	if (!split_row_filter_clauses(node->row_filter, &clauses, CurrentMemoryContext))
 	{
-		MemoryContextSwitchTo(oldcxt);
-		MemoryContextDelete(mcxt);
 		if (error_message != NULL)
 			*error_message = psprintf("GraphQL execution error: unsupported row filter syntax on relation \"%s\"",
 									  get_rel_name(node->relid));
@@ -2220,8 +2575,6 @@ build_row_filter_quals(ParseState *pstate,
 
 		if (eq == NULL)
 		{
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(mcxt);
 			if (error_message != NULL)
 				*error_message = psprintf("GraphQL execution error: unsupported row filter clause \"%s\"",
 										  clause);
@@ -2234,8 +2587,6 @@ build_row_filter_quals(ParseState *pstate,
 		attnum = get_attnum(node->relid, lhs);
 		if (attnum == InvalidAttrNumber)
 		{
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(mcxt);
 			if (error_message != NULL)
 				*error_message = psprintf("GraphQL execution error: row filter column \"%s\" does not exist on relation \"%s\"",
 										  lhs, get_rel_name(node->relid));
@@ -2244,11 +2595,7 @@ build_row_filter_quals(ParseState *pstate,
 
 		rhs_value = resolve_row_filter_rhs(rhs, error_message);
 		if (rhs_value == NULL)
-		{
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(mcxt);
 			return NULL;
-		}
 
 		type_id = get_atttype(node->relid, attnum);
 		getTypeInputInfo(type_id, &typinput, &typioparam);
@@ -2256,16 +2603,9 @@ build_row_filter_quals(ParseState *pstate,
 		expr = build_attnum_equality_clause(pstate, nsitem, node->relid, attnum,
 											value, false, error_message);
 		if (expr == NULL)
-		{
-			MemoryContextSwitchTo(oldcxt);
-			MemoryContextDelete(mcxt);
 			return NULL;
-		}
 		quals = make_and_qual(quals, (Node *) expr);
 	}
-
-	MemoryContextSwitchTo(oldcxt);
-	MemoryContextDelete(mcxt);
 	return quals;
 }
 
@@ -2910,7 +3250,7 @@ execute_raw_dml_mutation(Node *stmt_node,
 				if (child->kind != GRAPHQL_PLAN_RELATIONSHIP)
 					continue;
 				object->relationships[rel_idx].field_name =
-					MemoryContextStrdup(mcxt, child->response_name);
+					child->response_name;
 				object->relationships[rel_idx].is_array = child->is_array;
 				rel_idx++;
 			}
@@ -2949,6 +3289,7 @@ execute_raw_dml_mutation(Node *stmt_node,
 			!hydrate_relationships(objects, nobjects, child, mcxt, error_message))
 			return NULL;
 	}
+	release_exec_object_transients_array(objects, nobjects);
 	ereport(LOG, (errmsg("graphql mutation: relationship hydration complete")));
 
 	if (out_objects != NULL)
@@ -3809,7 +4150,10 @@ resolve_plan_node_variables(GraphQLPlanNode *node,
 	}
 	if (!resolve_graphql_value_variables(&node->mutation_objects, variables, mcxt, error_message) ||
 		!resolve_graphql_value_variables(&node->mutation_where, variables, mcxt, error_message) ||
-		!resolve_graphql_value_variables(&node->mutation_set, variables, mcxt, error_message))
+		!resolve_graphql_value_variables(&node->mutation_set, variables, mcxt, error_message) ||
+		!resolve_graphql_value_variables(&node->query_order_by, variables, mcxt, error_message) ||
+		!resolve_graphql_value_variables(&node->query_limit, variables, mcxt, error_message) ||
+		!resolve_graphql_value_variables(&node->query_offset, variables, mcxt, error_message))
 		return false;
 
 	foreach(lc, node->children)
@@ -4899,6 +5243,48 @@ build_object_join_key(GraphQLExecObject *object,
 	return buf.data;
 }
 
+static int
+compare_relationship_match_entries(const void *a, const void *b)
+{
+	const GraphQLRelationshipMatchEntry *left = a;
+	const GraphQLRelationshipMatchEntry *right = b;
+
+	if (left->key_text == NULL && right->key_text == NULL)
+		return 0;
+	if (left->key_text == NULL)
+		return -1;
+	if (right->key_text == NULL)
+		return 1;
+	return strcmp(left->key_text, right->key_text);
+}
+
+static GraphQLExecRelationshipValue *
+find_relationship_match(GraphQLRelationshipMatchEntry *entries,
+						  int nentries,
+						  const char *key_text)
+{
+	int			low = 0;
+	int			high = nentries - 1;
+
+	if (entries == NULL || nentries <= 0 || key_text == NULL)
+		return NULL;
+
+	while (low <= high)
+	{
+		int			mid = low + ((high - low) / 2);
+		int			cmp = strcmp(entries[mid].key_text, key_text);
+
+		if (cmp == 0)
+			return entries[mid].relationship;
+		if (cmp < 0)
+			low = mid + 1;
+		else
+			high = mid - 1;
+	}
+
+	return NULL;
+}
+
 static char *
 trim_in_place(char *value)
 {
@@ -5081,6 +5467,39 @@ sort_exec_objects_by_identity(Oid relid,
 		objects[j + 1] = object;
 		keys[j + 1] = key;
 	}
+}
+
+static void
+release_exec_object_transients(GraphQLExecObject *object)
+{
+	int			i;
+
+	if (object == NULL)
+		return;
+
+	for (i = 0; i < object->nfields; i++)
+	{
+		GraphQLExecFieldValue *field = &object->fields[i];
+
+		if (field->emit || field->isnull)
+			continue;
+		if (!get_typbyval(field->type_id) && DatumGetPointer(field->value) != NULL)
+			pfree(DatumGetPointer(field->value));
+		field->value = (Datum) 0;
+		field->isnull = true;
+	}
+}
+
+static void
+release_exec_object_transients_array(GraphQLExecObject **objects, int nobjects)
+{
+	int			i;
+
+	if (objects == NULL)
+		return;
+
+	for (i = 0; i < nobjects; i++)
+		release_exec_object_transients(objects[i]);
 }
 
 static void
@@ -5388,6 +5807,8 @@ introspection_named_type_kind(const GraphQLSchema *schema, const char *type_name
 		return "OBJECT";
 	if (is_synthetic_mutation_response_type(schema, type_name, &base_type))
 		return "OBJECT";
+	if (is_synthetic_aggregate_type(schema, type_name, &base_type))
+		return "OBJECT";
 
 	typeInfo = find_type_by_graphql_name(schema, type_name);
 	if (typeInfo != NULL)
@@ -5424,6 +5845,38 @@ is_synthetic_mutation_response_type(const GraphQLSchema *schema,
 									GraphQLTypeInfo **base_type_out)
 {
 	static const char *suffix = "_mutation_response";
+	Size		type_name_len;
+	Size		suffix_len = strlen(suffix);
+	char	   *base_name;
+	GraphQLTypeInfo *typeInfo;
+
+	if (base_type_out != NULL)
+		*base_type_out = NULL;
+	if (type_name == NULL)
+		return false;
+
+	type_name_len = strlen(type_name);
+	if (type_name_len <= suffix_len ||
+		strcmp(type_name + (type_name_len - suffix_len), suffix) != 0)
+		return false;
+
+	base_name = pnstrdup(type_name, type_name_len - suffix_len);
+	typeInfo = find_type_by_graphql_name(schema, base_name);
+	pfree(base_name);
+	if (typeInfo == NULL)
+		return false;
+
+	if (base_type_out != NULL)
+		*base_type_out = typeInfo;
+	return true;
+}
+
+static bool
+is_synthetic_aggregate_type(const GraphQLSchema *schema,
+							const char *type_name,
+							GraphQLTypeInfo **base_type_out)
+{
+	static const char *suffix = "_aggregate";
 	Size		type_name_len;
 	Size		suffix_len = strlen(suffix);
 	char	   *base_name;
@@ -5585,7 +6038,8 @@ build_directives_json(List *selection_set, MemoryContext mcxt)
 			if (strcmp(field->name, "name") == 0)
 				jsonb_put_string(&state, directives[i].name);
 			else if (strcmp(field->name, "description") == 0)
-				jsonb_put_null(&state);
+				jsonb_put_string(&state,
+								 graphql_directive_description(directives[i].name));
 			else if (strcmp(field->name, "isRepeatable") == 0)
 				jsonb_put_bool(&state, directives[i].is_repeatable);
 			else if (strcmp(field->name, "locations") == 0)
@@ -5605,8 +6059,12 @@ build_directives_json(List *selection_set, MemoryContext mcxt)
 					append_input_value_descriptor(&state, NULL, field->selection_set,
 												 directives[i].arg_name,
 												 directives[i].arg_type,
+												 graphql_directive_arg_description(directives[i].name,
+																					 directives[i].arg_name),
 												 directives[i].arg_not_null,
-												 NULL, mcxt);
+												 strcmp(directives[i].name, "deprecated") == 0 ?
+												 "\"No longer supported\"" : NULL,
+												 mcxt);
 				}
 				pushJsonbValue(&state, WJB_END_ARRAY, NULL);
 			}
@@ -5669,6 +6127,8 @@ build_enum_value_list_json(const GraphQLSchema *schema,
 				jsonb_put_key(&state, field->alias ? field->alias : field->name);
 				if (strcmp(field->name, "name") == 0)
 					jsonb_put_string(&state, builtin_values[i]);
+				else if (strcmp(field->name, "description") == 0)
+					jsonb_put_string(&state, "Built-in GraphQL enum value.");
 				else if (strcmp(field->name, "isDeprecated") == 0)
 					jsonb_put_bool(&state, false);
 				else
@@ -5696,6 +6156,8 @@ build_enum_value_list_json(const GraphQLSchema *schema,
 			jsonb_put_key(&state, field->alias ? field->alias : field->name);
 			if (strcmp(field->name, "name") == 0)
 				jsonb_put_string(&state, enumValue->label);
+			else if (strcmp(field->name, "description") == 0)
+				jsonb_put_string(&state, enumValue->description);
 			else if (strcmp(field->name, "isDeprecated") == 0)
 				jsonb_put_bool(&state, false);
 			else
@@ -5733,6 +6195,8 @@ build_input_field_list_json(const GraphQLSchema *schema,
 			jsonb_put_key(&state, field->alias ? field->alias : field->name);
 			if (strcmp(field->name, "name") == 0)
 				jsonb_put_string(&state, fieldInfo->field_name);
+			else if (strcmp(field->name, "description") == 0)
+				jsonb_put_string(&state, fieldInfo->description);
 			else if (strcmp(field->name, "type") == 0)
 				append_jsonb_copy(&state,
 								  build_type_reference_json(schema,
@@ -5740,6 +6204,10 @@ build_input_field_list_json(const GraphQLSchema *schema,
 														 fieldInfo->not_null,
 														 field->selection_set,
 														 mcxt));
+			else if (strcmp(field->name, "defaultValue") == 0)
+				jsonb_put_string(&state, fieldInfo->default_value);
+			else if (strcmp(field->name, "isDeprecated") == 0)
+				jsonb_put_bool(&state, false);
 			else
 				jsonb_put_null(&state);
 		}
@@ -5761,7 +6229,6 @@ build_field_list_json(const GraphQLSchema *schema,
 	GraphQLTypeInfo *base_mutation_type = NULL;
 	ListCell   *lc;
 
-	(void) include_deprecated;
 	typeInfo = find_type_by_graphql_name(schema, type_name);
 	memset(&state, 0, sizeof(state));
 	state.outcontext = mcxt;
@@ -5779,9 +6246,33 @@ build_field_list_json(const GraphQLSchema *schema,
 				jsonb_put_key(&state, field->alias ? field->alias : field->name);
 				if (strcmp(field->name, "name") == 0)
 					jsonb_put_string(&state, rootType->graphql_name);
+				else if (strcmp(field->name, "description") == 0)
+					jsonb_put_string(&state,
+									 graphql_root_field_description("Query",
+																 rootType->graphql_name));
 				else if (strcmp(field->name, "args") == 0)
 				{
 					pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "where",
+												 psprintf("%s_bool_exp", rootType->graphql_name),
+												 graphql_query_arg_description(rootType->graphql_name, "where"),
+												 false, NULL, mcxt);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "order_by",
+												 psprintf("[%s_order_by]", rootType->graphql_name),
+												 graphql_query_arg_description(rootType->graphql_name, "order_by"),
+												 false, NULL, mcxt);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "limit",
+												 "Int",
+												 graphql_query_arg_description(rootType->graphql_name, "limit"),
+												 false, NULL, mcxt);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "offset",
+												 "Int",
+												 graphql_query_arg_description(rootType->graphql_name, "offset"),
+												 false, NULL, mcxt);
 					pushJsonbValue(&state, WJB_END_ARRAY, NULL);
 				}
 				else if (strcmp(field->name, "type") == 0)
@@ -5789,6 +6280,42 @@ build_field_list_json(const GraphQLSchema *schema,
 									  build_type_reference_json(schema,
 																psprintf("[%s]", rootType->graphql_name),
 																false,
+																field->selection_set,
+																mcxt));
+				else if (strcmp(field->name, "isDeprecated") == 0)
+					jsonb_put_bool(&state, false);
+				else
+					jsonb_put_null(&state);
+			}
+			pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+
+			pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+			foreach_node(GraphQLField, field, selection_set)
+			{
+				char	   *aggregate_field_name = psprintf("%s_aggregate", rootType->graphql_name);
+
+				jsonb_put_key(&state, field->alias ? field->alias : field->name);
+				if (strcmp(field->name, "name") == 0)
+					jsonb_put_string(&state, aggregate_field_name);
+				else if (strcmp(field->name, "description") == 0)
+					jsonb_put_string(&state,
+									 graphql_root_field_description("Query",
+																 aggregate_field_name));
+				else if (strcmp(field->name, "args") == 0)
+				{
+					pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "where",
+												 psprintf("%s_bool_exp", rootType->graphql_name),
+												 graphql_query_arg_description(aggregate_field_name, "where"),
+												 false, NULL, mcxt);
+					pushJsonbValue(&state, WJB_END_ARRAY, NULL);
+				}
+				else if (strcmp(field->name, "type") == 0)
+					append_jsonb_copy(&state,
+									  build_type_reference_json(schema,
+																psprintf("%s_aggregate", rootType->graphql_name),
+																true,
 																field->selection_set,
 																mcxt));
 				else if (strcmp(field->name, "isDeprecated") == 0)
@@ -5811,6 +6338,10 @@ build_field_list_json(const GraphQLSchema *schema,
 					jsonb_put_key(&state, field->alias ? field->alias : field->name);
 					if (strcmp(field->name, "name") == 0)
 						jsonb_put_string(&state, meta_fields[i]);
+					else if (strcmp(field->name, "description") == 0)
+						jsonb_put_string(&state,
+										 graphql_root_field_description("Query",
+																	 meta_fields[i]));
 					else if (strcmp(field->name, "args") == 0)
 					{
 						pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
@@ -5822,10 +6353,18 @@ build_field_list_json(const GraphQLSchema *schema,
 								jsonb_put_key(&state, arg_field->alias ? arg_field->alias : arg_field->name);
 								if (strcmp(arg_field->name, "name") == 0)
 									jsonb_put_string(&state, "name");
+								else if (strcmp(arg_field->name, "description") == 0)
+									jsonb_put_string(&state,
+													 graphql_query_arg_description("__type",
+																				  "name"));
 								else if (strcmp(arg_field->name, "type") == 0)
 									append_jsonb_copy(&state,
 													  build_type_reference_json(schema, "String", true,
 																			 arg_field->selection_set, mcxt));
+								else if (strcmp(arg_field->name, "defaultValue") == 0)
+									jsonb_put_null(&state);
+								else if (strcmp(arg_field->name, "isDeprecated") == 0)
+									jsonb_put_bool(&state, false);
 								else
 									jsonb_put_null(&state);
 							}
@@ -5848,6 +6387,7 @@ build_field_list_json(const GraphQLSchema *schema,
 				}
 				pushJsonbValue(&state, WJB_END_OBJECT, NULL);
 			}
+
 		}
 	}
 	else if (strcmp(type_name, "Mutation") == 0)
@@ -5871,6 +6411,10 @@ build_field_list_json(const GraphQLSchema *schema,
 					jsonb_put_key(&state, field->alias ? field->alias : field->name);
 					if (strcmp(field->name, "name") == 0)
 						jsonb_put_string(&state, psprintf("%s%s", names[i], graphql_type_name));
+					else if (strcmp(field->name, "description") == 0)
+						jsonb_put_string(&state,
+										 graphql_root_field_description("Mutation",
+																	 psprintf("%s%s", names[i], graphql_type_name)));
 					else if (strcmp(field->name, "args") == 0)
 					{
 						pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
@@ -5878,22 +6422,30 @@ build_field_list_json(const GraphQLSchema *schema,
 							append_input_value_descriptor(&state, schema, field->selection_set,
 														 "objects",
 														 psprintf("[%s_insert_input]", graphql_type_name),
+														 graphql_mutation_arg_description(psprintf("%s%s", names[i], graphql_type_name),
+																						  "objects"),
 														 true, NULL, mcxt);
 						else if (strcmp(names[i], "update_") == 0)
 						{
 							append_input_value_descriptor(&state, schema, field->selection_set,
 														 "where",
 														 psprintf("%s_bool_exp", graphql_type_name),
+														 graphql_mutation_arg_description(psprintf("%s%s", names[i], graphql_type_name),
+																						  "where"),
 														 true, NULL, mcxt);
 							append_input_value_descriptor(&state, schema, field->selection_set,
 														 "set",
 														 psprintf("%s_set_input", graphql_type_name),
+														 graphql_mutation_arg_description(psprintf("%s%s", names[i], graphql_type_name),
+																						  "set"),
 														 true, NULL, mcxt);
 						}
 						else
 							append_input_value_descriptor(&state, schema, field->selection_set,
 														 "where",
 														 psprintf("%s_bool_exp", graphql_type_name),
+														 graphql_mutation_arg_description(psprintf("%s%s", names[i], graphql_type_name),
+																						  "where"),
 														 true, NULL, mcxt);
 						pushJsonbValue(&state, WJB_END_ARRAY, NULL);
 					}
@@ -5928,6 +6480,10 @@ build_field_list_json(const GraphQLSchema *schema,
 				jsonb_put_key(&state, field->alias ? field->alias : field->name);
 				if (strcmp(field->name, "name") == 0)
 					jsonb_put_string(&state, rootType->graphql_name);
+				else if (strcmp(field->name, "description") == 0)
+					jsonb_put_string(&state,
+									 graphql_root_field_description("Subscription",
+																 rootType->graphql_name));
 				else if (strcmp(field->name, "args") == 0)
 				{
 					pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
@@ -5952,9 +6508,18 @@ build_field_list_json(const GraphQLSchema *schema,
 		append_meta_type_field_objects(&state, schema, type_name, selection_set, mcxt);
 	else if (is_synthetic_mutation_response_type(schema, type_name, &base_mutation_type))
 	{
-		append_field_descriptor(&state, schema, selection_set, "affected_rows", "Int", true, mcxt);
+		append_field_descriptor(&state, schema, selection_set, "affected_rows", "Int",
+								"Number of rows affected by the mutation.",
+								true, mcxt);
 		append_field_descriptor(&state, schema, selection_set, "returning",
 								psprintf("[%s]", base_mutation_type->graphql_name),
+								"Rows returned by the mutation after execution.",
+								true, mcxt);
+	}
+	else if (is_synthetic_aggregate_type(schema, type_name, &base_mutation_type))
+	{
+		append_field_descriptor(&state, schema, selection_set, "count", "Int",
+								"Count of rows matching the aggregate filter.",
 								true, mcxt);
 	}
 	else if (typeInfo != NULL)
@@ -5969,6 +6534,8 @@ build_field_list_json(const GraphQLSchema *schema,
 				jsonb_put_key(&state, field->alias ? field->alias : field->name);
 				if (strcmp(field->name, "name") == 0)
 					jsonb_put_string(&state, columnInfo->graphql_name);
+				else if (strcmp(field->name, "description") == 0)
+					jsonb_put_string(&state, columnInfo->description);
 				else if (strcmp(field->name, "args") == 0)
 				{
 					pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
@@ -6008,9 +6575,31 @@ build_field_list_json(const GraphQLSchema *schema,
 				jsonb_put_key(&state, field->alias ? field->alias : field->name);
 				if (strcmp(field->name, "name") == 0)
 					jsonb_put_string(&state, relationship->field_name);
+				else if (strcmp(field->name, "description") == 0)
+					jsonb_put_string(&state, relationship->description);
 				else if (strcmp(field->name, "args") == 0)
 				{
 					pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "where",
+												 psprintf("%s_bool_exp", targetType->graphql_name),
+												 graphql_query_arg_description(relationship->field_name, "where"),
+												 false, NULL, mcxt);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "order_by",
+												 psprintf("[%s_order_by]", targetType->graphql_name),
+												 graphql_query_arg_description(relationship->field_name, "order_by"),
+												 false, NULL, mcxt);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "limit",
+												 "Int",
+												 graphql_query_arg_description(relationship->field_name, "limit"),
+												 false, NULL, mcxt);
+					append_input_value_descriptor(&state, schema, field->selection_set,
+												 "offset",
+												 "Int",
+												 graphql_query_arg_description(relationship->field_name, "offset"),
+												 false, NULL, mcxt);
 					pushJsonbValue(&state, WJB_END_ARRAY, NULL);
 				}
 				else if (strcmp(field->name, "type") == 0)
@@ -6076,6 +6665,10 @@ build_schema_types_json(const GraphQLSchema *schema,
 										   psprintf("%s_mutation_response",
 													typeInfo->graphql_name),
 										   selection_set, mcxt);
+		append_named_type_selection_object(&state, schema,
+										   psprintf("%s_aggregate",
+													typeInfo->graphql_name),
+										   selection_set, mcxt);
 	}
 
 	foreach(lc, schema->named_types)
@@ -6124,7 +6717,7 @@ append_named_type_selection_object(JsonbInState *state,
 		else if (strcmp(field->name, "name") == 0)
 			jsonb_put_string(state, type_name);
 		else if (strcmp(field->name, "description") == 0)
-			jsonb_put_null(state);
+			jsonb_put_string(state, graphql_type_description(schema, type_name));
 		else if (strcmp(field->name, "fields") == 0)
 		{
 			if (strcmp(kind, "OBJECT") == 0)
@@ -6182,12 +6775,179 @@ is_builtin_scalar_type_name(const char *type_name)
 		 strcmp(type_name, "BigInt") == 0);
 }
 
+static const char *
+graphql_builtin_scalar_description(const char *type_name)
+{
+	if (type_name == NULL)
+		return NULL;
+	if (strcmp(type_name, "Boolean") == 0)
+		return "The `Boolean` scalar type represents `true` or `false`.";
+	if (strcmp(type_name, "Int") == 0)
+		return "The `Int` scalar type represents a signed 32-bit numeric value.";
+	if (strcmp(type_name, "Float") == 0)
+		return "The `Float` scalar type represents a signed double-precision numeric value.";
+	if (strcmp(type_name, "String") == 0)
+		return "The `String` scalar type represents textual data.";
+	if (strcmp(type_name, "ID") == 0)
+		return "The `ID` scalar type represents a unique identifier.";
+	if (strcmp(type_name, "BigInt") == 0)
+		return "The `BigInt` scalar type represents a signed 64-bit integer value.";
+	if (strcmp(type_name, "UUID") == 0)
+		return "The `UUID` scalar type represents a universally unique identifier.";
+	if (strcmp(type_name, "Date") == 0)
+		return "The `Date` scalar type represents a calendar date.";
+	if (strcmp(type_name, "Time") == 0)
+		return "The `Time` scalar type represents a time of day.";
+	if (strcmp(type_name, "DateTime") == 0)
+		return "The `DateTime` scalar type represents a timestamp.";
+	if (strcmp(type_name, "Bytes") == 0)
+		return "The `Bytes` scalar type represents binary data.";
+	if (strcmp(type_name, "Decimal") == 0)
+		return "The `Decimal` scalar type represents an arbitrary-precision numeric value.";
+	if (strcmp(type_name, "JSON") == 0)
+		return "The `JSON` scalar type represents arbitrary JSON values.";
+	return NULL;
+}
+
+static const char *
+graphql_type_description(const GraphQLSchema *schema, const char *type_name)
+{
+	GraphQLTypeInfo *typeInfo;
+	GraphQLInputObjectInfo *inputObject;
+	GraphQLNamedTypeInfo *namedType;
+	GraphQLTypeInfo *base_type = NULL;
+	const char *builtin;
+
+	if (type_name == NULL)
+		return NULL;
+	if ((builtin = graphql_builtin_scalar_description(type_name)) != NULL)
+		return builtin;
+	if (strcmp(type_name, "Query") == 0)
+		return "The root query type of this schema.";
+	if (strcmp(type_name, "Mutation") == 0)
+		return "The root mutation type of this schema.";
+	if (strcmp(type_name, "Subscription") == 0)
+		return "The root subscription type of this schema.";
+	if (strcmp(type_name, "__Schema") == 0)
+		return "A GraphQL schema.";
+	if (strcmp(type_name, "__Type") == 0)
+		return "The fundamental unit of any GraphQL schema.";
+	if (strcmp(type_name, "__Field") == 0)
+		return "Object and interface types describe their fields with `__Field` values.";
+	if (strcmp(type_name, "__InputValue") == 0)
+		return "Arguments and input object fields are described by `__InputValue` values.";
+	if (strcmp(type_name, "__EnumValue") == 0)
+		return "Enum values are described by `__EnumValue` values.";
+	if (strcmp(type_name, "__Directive") == 0)
+		return "A directive supported by the GraphQL schema.";
+	if (strcmp(type_name, "__TypeKind") == 0)
+		return "An enum describing what kind of type a given `__Type` is.";
+	if (strcmp(type_name, "__DirectiveLocation") == 0)
+		return "An enum describing valid locations for directives.";
+
+	if (is_synthetic_mutation_response_type(schema, type_name, &base_type))
+		return "The response payload returned by a mutation field.";
+	if (is_synthetic_aggregate_type(schema, type_name, &base_type))
+		return "Aggregate result object for a relation.";
+
+	typeInfo = find_type_by_graphql_name(schema, type_name);
+	if (typeInfo != NULL)
+		return typeInfo->description;
+
+	inputObject = find_input_object_by_graphql_name(schema, type_name);
+	if (inputObject != NULL)
+		return inputObject->description;
+
+	namedType = find_named_type_by_graphql_name(schema, type_name);
+	if (namedType != NULL)
+		return namedType->description;
+
+	return NULL;
+}
+
+static const char *
+graphql_directive_description(const char *directive_name)
+{
+	if (strcmp(directive_name, "include") == 0)
+		return "Directs the executor to include this field or fragment only when the `if` argument is true.";
+	if (strcmp(directive_name, "skip") == 0)
+		return "Directs the executor to skip this field or fragment when the `if` argument is true.";
+	if (strcmp(directive_name, "deprecated") == 0)
+		return "Marks an element of a GraphQL schema as no longer supported.";
+	if (strcmp(directive_name, "specifiedBy") == 0)
+		return "Exposes the specification URL for a custom scalar.";
+	if (strcmp(directive_name, "oneOf") == 0)
+		return "Indicates that an input object accepts exactly one field.";
+	return NULL;
+}
+
+static const char *
+graphql_directive_arg_description(const char *directive_name,
+								  const char *arg_name)
+{
+	if (strcmp(directive_name, "include") == 0 && strcmp(arg_name, "if") == 0)
+		return "Included when true.";
+	if (strcmp(directive_name, "skip") == 0 && strcmp(arg_name, "if") == 0)
+		return "Skipped when true.";
+	if (strcmp(directive_name, "deprecated") == 0 && strcmp(arg_name, "reason") == 0)
+		return "Explains why this element is deprecated.";
+	if (strcmp(directive_name, "specifiedBy") == 0 && strcmp(arg_name, "url") == 0)
+		return "The URL that specifies the scalar behavior.";
+	return NULL;
+}
+
+static const char *
+graphql_root_field_description(const char *root_type_name, const char *field_name)
+{
+	static char buffer[256];
+
+	if (strcmp(root_type_name, "Query") == 0)
+	{
+		if (strcmp(field_name, "__schema") == 0)
+			return "Access the current GraphQL schema.";
+		if (strcmp(field_name, "__type") == 0)
+			return "Look up a type in the current GraphQL schema by name.";
+		snprintf(buffer, sizeof(buffer), "Fetch rows from %s.", field_name);
+		return buffer;
+	}
+	if (strcmp(root_type_name, "Mutation") == 0)
+	{
+		snprintf(buffer, sizeof(buffer), "Execute mutation field %s.", field_name);
+		return buffer;
+	}
+	if (strcmp(root_type_name, "Subscription") == 0)
+	{
+		snprintf(buffer, sizeof(buffer), "Subscribe to changes for %s.", field_name);
+		return buffer;
+	}
+	return NULL;
+}
+
+static const char *
+graphql_mutation_arg_description(const char *field_name, const char *arg_name)
+{
+	static char buffer[256];
+
+	snprintf(buffer, sizeof(buffer), "Argument %s for mutation %s.", arg_name, field_name);
+	return buffer;
+}
+
+static const char *
+graphql_query_arg_description(const char *field_name, const char *arg_name)
+{
+	static char buffer[256];
+
+	snprintf(buffer, sizeof(buffer), "Argument %s for query field %s.", arg_name, field_name);
+	return buffer;
+}
+
 static void
 append_field_descriptor(JsonbInState *state,
 						const GraphQLSchema *schema,
 						List *selection_set,
 						const char *field_name,
 						const char *type_name,
+						const char *description,
 						bool not_null,
 						MemoryContext mcxt)
 {
@@ -6197,6 +6957,8 @@ append_field_descriptor(JsonbInState *state,
 		jsonb_put_key(state, field->alias ? field->alias : field->name);
 		if (strcmp(field->name, "name") == 0)
 			jsonb_put_string(state, field_name);
+		else if (strcmp(field->name, "description") == 0)
+			jsonb_put_string(state, description);
 		else if (strcmp(field->name, "args") == 0)
 		{
 			pushJsonbValue(state, WJB_BEGIN_ARRAY, NULL);
@@ -6220,6 +6982,7 @@ append_input_value_descriptor(JsonbInState *state,
 							  List *selection_set,
 							  const char *field_name,
 							  const char *type_name,
+							  const char *description,
 							  bool not_null,
 							  const char *default_value,
 							  MemoryContext mcxt)
@@ -6230,8 +6993,9 @@ append_input_value_descriptor(JsonbInState *state,
 		jsonb_put_key(state, field->alias ? field->alias : field->name);
 		if (strcmp(field->name, "name") == 0)
 			jsonb_put_string(state, field_name);
-		else if (strcmp(field->name, "description") == 0 ||
-				 strcmp(field->name, "deprecationReason") == 0)
+		else if (strcmp(field->name, "description") == 0)
+			jsonb_put_string(state, description);
+		else if (strcmp(field->name, "deprecationReason") == 0)
 			jsonb_put_null(state);
 		else if (strcmp(field->name, "type") == 0)
 			append_jsonb_copy(state,
@@ -6261,57 +7025,93 @@ append_meta_type_field_objects(JsonbInState *state,
 {
 	if (strcmp(type_name, "__Schema") == 0)
 	{
-		append_field_descriptor(state, schema, selection_set, "queryType", "__Type", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "mutationType", "__Type", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "subscriptionType", "__Type", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "types", "[__Type]", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "directives", "[__Directive]", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "queryType", "__Type",
+								"The root query type for this schema.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "mutationType", "__Type",
+								"The root mutation type for this schema.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "subscriptionType", "__Type",
+								"The root subscription type for this schema.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "types", "[__Type]",
+								"All types referenced by this schema.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "directives", "[__Directive]",
+								"All directives supported by this schema.", true, mcxt);
 	}
 	else if (strcmp(type_name, "__Type") == 0)
 	{
-		append_field_descriptor(state, schema, selection_set, "kind", "__TypeKind", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "name", "String", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "description", "String", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "specifiedByURL", "String", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "fields", "[__Field]", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "inputFields", "[__InputValue]", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "interfaces", "[__Type]", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "enumValues", "[__EnumValue]", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "possibleTypes", "[__Type]", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "ofType", "__Type", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "kind", "__TypeKind",
+								"The kind of type this is.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "name", "String",
+								"The name of this type.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "description", "String",
+								"The description of this type.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "specifiedByURL", "String",
+								"The URL that specifies the behavior of this scalar.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "fields", "[__Field]",
+								"Fields defined by this object or interface type.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "inputFields", "[__InputValue]",
+								"Input fields defined by this input object type.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "interfaces", "[__Type]",
+								"Interfaces implemented by this type.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "enumValues", "[__EnumValue]",
+								"Enum values defined by this enum type.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "possibleTypes", "[__Type]",
+								"Possible concrete types for this abstract type.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "ofType", "__Type",
+								"The wrapped type for list and non-null types.", false, mcxt);
 	}
 	else if (strcmp(type_name, "__Field") == 0)
 	{
-		append_field_descriptor(state, schema, selection_set, "name", "String", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "description", "String", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "args", "[__InputValue]", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "type", "__Type", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "isDeprecated", "Boolean", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "deprecationReason", "String", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "name", "String",
+								"The name of this field.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "description", "String",
+								"The description of this field.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "args", "[__InputValue]",
+								"Arguments accepted by this field.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "type", "__Type",
+								"The return type of this field.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "isDeprecated", "Boolean",
+								"Whether this field is deprecated.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "deprecationReason", "String",
+								"The reason this field is deprecated.", false, mcxt);
 	}
 	else if (strcmp(type_name, "__InputValue") == 0)
 	{
-		append_field_descriptor(state, schema, selection_set, "name", "String", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "description", "String", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "type", "__Type", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "defaultValue", "String", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "isDeprecated", "Boolean", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "deprecationReason", "String", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "name", "String",
+								"The name of this input value.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "description", "String",
+								"The description of this input value.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "type", "__Type",
+								"The type of this input value.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "defaultValue", "String",
+								"The default value used when this input value is omitted.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "isDeprecated", "Boolean",
+								"Whether this input value is deprecated.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "deprecationReason", "String",
+								"The reason this input value is deprecated.", false, mcxt);
 	}
 	else if (strcmp(type_name, "__EnumValue") == 0)
 	{
-		append_field_descriptor(state, schema, selection_set, "name", "String", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "description", "String", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "isDeprecated", "Boolean", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "deprecationReason", "String", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "name", "String",
+								"The name of this enum value.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "description", "String",
+								"The description of this enum value.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "isDeprecated", "Boolean",
+								"Whether this enum value is deprecated.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "deprecationReason", "String",
+								"The reason this enum value is deprecated.", false, mcxt);
 	}
 	else if (strcmp(type_name, "__Directive") == 0)
 	{
-		append_field_descriptor(state, schema, selection_set, "name", "String", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "description", "String", false, mcxt);
-		append_field_descriptor(state, schema, selection_set, "isRepeatable", "Boolean", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "locations", "[__DirectiveLocation]", true, mcxt);
-		append_field_descriptor(state, schema, selection_set, "args", "[__InputValue]", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "name", "String",
+								"The name of this directive.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "description", "String",
+								"The description of this directive.", false, mcxt);
+		append_field_descriptor(state, schema, selection_set, "isRepeatable", "Boolean",
+								"Whether this directive can be repeated at a location.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "locations", "[__DirectiveLocation]",
+								"Locations where this directive can be applied.", true, mcxt);
+		append_field_descriptor(state, schema, selection_set, "args", "[__InputValue]",
+								"Arguments accepted by this directive.", true, mcxt);
 	}
 }
 
@@ -6377,7 +7177,7 @@ build_introspection_named_type_json(const GraphQLSchema *schema,
 		else if (strcmp(field->name, "name") == 0)
 			jsonb_put_string(&state, type_name);
 		else if (strcmp(field->name, "description") == 0)
-			jsonb_put_null(&state);
+			jsonb_put_string(&state, graphql_type_description(schema, type_name));
 		else if (strcmp(field->name, "fields") == 0)
 		{
 			if (strcmp(kind, "OBJECT") == 0)

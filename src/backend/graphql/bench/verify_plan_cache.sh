@@ -140,6 +140,19 @@ verify_same_shape_different_values() {
     '.data.plan_cache_users | map(.id)' '[2]'
 }
 
+verify_same_shape_different_pagination_values() {
+  local payload_one
+  local payload_two
+
+  payload_one='{"query":"query FetchUsers($limit: Int!, $offset: Int!) { plan_cache_users(order_by:[{id:DESC}], limit:$limit, offset:$offset) { id name } }","operationName":"FetchUsers","variables":{"limit":1,"offset":0}}'
+  payload_two='{"query":"query FetchUsers($limit: Int!, $offset: Int!) { plan_cache_users(order_by:[{id:DESC}], limit:$limit, offset:$offset) { id name } }","operationName":"FetchUsers","variables":{"limit":1,"offset":1}}'
+
+  expect_json "same shape different pagination values (page 1)" "${payload_one}" \
+    '.data.plan_cache_users | map(.id)' '[2]'
+  expect_json "same shape different pagination values (page 2)" "${payload_two}" \
+    '.data.plan_cache_users | map(.id)' '[1]'
+}
+
 verify_same_shape_different_roles() {
   local payload='{"query":"query { plan_cache_users { id name } }"}'
   local actual_a
@@ -177,6 +190,20 @@ verify_relationship_queries_with_reused_plans() {
     '.data.plan_cache_users[0].plan_cache_posts_collection | map(.id)' '[10,11]'
 }
 
+verify_ordered_queries_with_reused_plans() {
+  local payload='{"query":"query OrderedUsers($limit: Int!, $offset: Int!) { plan_cache_users(order_by:[{id:DESC}], limit:$limit, offset:$offset) { id name } }","operationName":"OrderedUsers","variables":{"limit":2,"offset":0}}'
+
+  expect_json "ordered query with reused plan" "${payload}" \
+    '.data.plan_cache_users | map(.id)' '[2,1]'
+}
+
+verify_aggregate_queries_with_reused_plans() {
+  local payload='{"query":"query CountUsers($tenant: String!) { plan_cache_users_aggregate(where: { tenant_id: { _eq: $tenant } }) { count } }","operationName":"CountUsers","variables":{"tenant":"tenant-a"}}'
+
+  expect_json "aggregate query with reused plan" "${payload}" \
+    '.data.plan_cache_users_aggregate.count' '1'
+}
+
 verify_row_filtered_queries_with_reused_plans() {
   local payload='{"query":"query FetchUsers($id: Int!) { plan_cache_users(where: { id: { _eq: $id } }) { id tenant_id name } }","operationName":"FetchUsers","variables":{"id":2}}'
   local actual
@@ -187,15 +214,34 @@ verify_row_filtered_queries_with_reused_plans() {
   echo "ok row-filtered queries with reused plans"
 }
 
+verify_role_filtered_aggregate_with_reused_plans() {
+  local payload='{"query":"query { plan_cache_users_aggregate { count } }"}'
+  local actual_a
+  local actual_b
+
+  actual_a="$(curl -sS -H 'content-type: application/json' -H 'X-GraphQL-Role: graphql_role_a' \
+    -X POST "${GRAPHQL_URL}" --data "${payload}" | jq -c '.data.plan_cache_users_aggregate.count')"
+  actual_b="$(curl -sS -H 'content-type: application/json' -H 'X-GraphQL-Role: graphql_role_b' \
+    -X POST "${GRAPHQL_URL}" --data "${payload}" | jq -c '.data.plan_cache_users_aggregate.count')"
+
+  [[ "${actual_a}" == '1' ]] || { echo "FAIL role-filtered aggregate (role a): ${actual_a}" >&2; exit 1; }
+  [[ "${actual_b}" == '1' ]] || { echo "FAIL role-filtered aggregate (role b): ${actual_b}" >&2; exit 1; }
+  echo "ok role-filtered aggregate with reused plans"
+}
+
 main() {
   require_jq
   seed_fixture
   write_policy_file
   verify_same_shape_different_values
+  verify_same_shape_different_pagination_values
   verify_same_shape_different_roles
   verify_schema_invalidation_after_ddl
   verify_relationship_queries_with_reused_plans
+  verify_ordered_queries_with_reused_plans
+  verify_aggregate_queries_with_reused_plans
   verify_row_filtered_queries_with_reused_plans
+  verify_role_filtered_aggregate_with_reused_plans
   echo "all GraphQL plan-cache verification checks passed"
 }
 

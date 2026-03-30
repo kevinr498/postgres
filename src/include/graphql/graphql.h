@@ -15,6 +15,7 @@
 #include "postgres.h"
 
 #include "datatype/timestamp.h"
+#include "executor/executor.h"
 #include "nodes/pg_list.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -33,6 +34,7 @@ typedef enum GraphQLTypeMappingKind
 typedef struct GraphQLEnumValueInfo
 {
 	char	   *label;
+	char	   *description;
 } GraphQLEnumValueInfo;
 
 typedef struct GraphQLNamedTypeInfo
@@ -47,6 +49,7 @@ typedef struct GraphQLNamedTypeInfo
 	char	   *pg_name;
 	char	   *graphql_name;
 	char	   *graphql_input_name;
+	char	   *description;
 	List	   *enum_values;	/* List of GraphQLEnumValueInfo */
 } GraphQLNamedTypeInfo;
 
@@ -63,6 +66,8 @@ typedef struct GraphQLInputFieldInfo
 	AttrNumber	attnum;
 	char	   *field_name;
 	char	   *graphql_type_name;
+	char	   *description;
+	char	   *default_value;
 	bool		not_null;
 	bool		is_list;
 } GraphQLInputFieldInfo;
@@ -72,6 +77,7 @@ typedef struct GraphQLInputObjectInfo
 	Oid			relid;
 	GraphQLInputObjectKind kind;
 	char	   *graphql_name;
+	char	   *description;
 	List	   *fields;		/* List of GraphQLInputFieldInfo */
 } GraphQLInputObjectInfo;
 
@@ -89,6 +95,8 @@ typedef struct GraphQLColumnInfo
 	GraphQLTypeMappingKind mapping_kind;
 	char	   *graphql_type_name;
 	char	   *graphql_input_type_name;
+	char	   *description;
+	char	   *default_value;
 	bool		not_null;
 	bool		selectable;
 	bool		insertable;
@@ -101,6 +109,7 @@ typedef struct GraphQLRelationshipInfo
 	Oid			source_relid;
 	Oid			target_relid;
 	char	   *field_name;
+	char	   *description;
 	bool		is_array;
 	bool		is_inbound;
 	bool		is_one_to_one;
@@ -117,6 +126,7 @@ typedef struct GraphQLTypeInfo
 	char	   *schema_name;
 	char	   *relation_name;
 	char	   *graphql_name;
+	char	   *description;
 	bool		selectable;
 	bool		insertable;
 	bool		updatable;
@@ -167,19 +177,38 @@ extern void InitGraphQLSubsystem(void);
 extern void InitGraphQLPostmaster(void);
 extern void GraphQLHTTPRegister(void);
 extern void GraphQLHTTPMain(Datum main_arg);
+extern pg_noreturn void GraphQLHTTPBackendMain(void);
 extern void GraphQLInvalidateSchemaCache(void);
 extern GraphQLSchema *GetGraphQLSchemaSnapshot(Oid roleid);
 
 extern bool GraphQLHTTPEnabled;
 extern int	GraphQLHTTPPort;
 extern int	GraphQLHTTPWorkers;
+extern int	GraphQLHTTPKeepAliveTimeoutMs;
+extern int	GraphQLHTTPMaxKeepAliveRequests;
+extern int	GraphQLHTTPMinFreeProcs;
+extern bool GraphQLHTTPLogConnections;
 extern char *GraphQLHTTPListenAddress;
 extern char *GraphQLHTTPDatabase;
+extern bool GraphQLJWTRequire;
+extern char *GraphQLAdminPassword;
+extern char *GraphQLJWTSecret;
+extern char *GraphQLJWTIssuer;
+extern char *GraphQLJWTAudience;
+extern char *GraphQLJWTRoleClaim;
+extern char *GraphQLJWTClaimsPrefix;
 extern bool GraphQLLogPerfStats;
+extern char *GraphQLSubscriptionChannelPrefix;
+extern int	GraphQLWebsocketIdleTimeoutMs;
+extern bool GraphQLResponseCacheEnabled;
+extern int	GraphQLResponseCacheMaxBytes;
+extern int	GraphQLResponseCacheMaxRows;
 
 extern uint64 GraphQLGetSchemaCacheGeneration(void);
 extern bool GraphQLSchemaCacheIsDirty(void);
 extern void GraphQLMarkSchemaCacheClean(void);
+extern char *GraphQLBuildSubscriptionChannel(Oid dboid, Oid relid,
+											 MemoryContext mcxt);
 
 extern bool GraphQLRelationIsSupported(char relkind);
 extern bool GraphQLGetRelationPermissions(Oid relid, Oid roleid,

@@ -44,6 +44,7 @@ typedef enum CAC_state
 typedef struct BackendStartupData
 {
 	CAC_state	canAcceptConnections;
+	bool		is_graphql_http;
 
 	/*
 	 * Time at which the connection client socket is created. Only used for

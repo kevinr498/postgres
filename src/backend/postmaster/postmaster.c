@@ -234,6 +234,7 @@ int			ReservedConnections;
 #define MAXLISTEN	64
 static int	NumListenSockets = 0;
 static pgsocket *ListenSockets = NULL;
+static bool *ListenSocketIsGraphQL = NULL;
 
 /* still more option variables */
 bool		EnableSSL = false;
@@ -437,9 +438,12 @@ static void UpdatePMState(PMState newState);
 
 pg_noreturn static void ExitPostmaster(int status);
 static int	ServerLoop(void);
-static int	BackendStartup(ClientSocket *client_sock);
+static int	BackendStartup(ClientSocket *client_sock, bool is_graphql_http);
 static void report_fork_failure_to_client(ClientSocket *client_sock, int errnum);
 static CAC_state canAcceptConnections(BackendType backend_type);
+static void MarkListenSocketsGraphQL(int first_socket, int last_socket,
+									 bool is_graphql_http);
+static bool IsGraphQLListenSocket(pgsocket sock);
 static void signal_child(PMChild *pmchild, int signal);
 static bool SignalChildren(int signal, BackendTypeMask targetMask);
 static void TerminateChildren(int signal);
@@ -930,7 +934,6 @@ PostmasterMain(int argc, char *argv[])
 	 * before any modules had a chance to take the background worker slots.
 	 */
 	ApplyLauncherRegister();
-	GraphQLHTTPRegister();
 
 	/*
 	 * process any libraries that should be preloaded at postmaster start
@@ -1115,6 +1118,7 @@ PostmasterMain(int argc, char *argv[])
 	 * sockets again at postmaster shutdown.
 	 */
 	ListenSockets = palloc(MAXLISTEN * sizeof(pgsocket));
+	ListenSocketIsGraphQL = palloc0(MAXLISTEN * sizeof(bool));
 	on_proc_exit(CloseServerPorts, 0);
 
 	if (ListenAddresses)
@@ -1142,19 +1146,29 @@ PostmasterMain(int argc, char *argv[])
 			char	   *curhost = (char *) lfirst(l);
 
 			if (strcmp(curhost, "*") == 0)
+			{
+				int			first_socket = NumListenSockets;
+
 				status = ListenServerPort(AF_UNSPEC, NULL,
 										  (unsigned short) PostPortNumber,
 										  NULL,
 										  ListenSockets,
 										  &NumListenSockets,
 										  MAXLISTEN);
+				MarkListenSocketsGraphQL(first_socket, NumListenSockets, false);
+			}
 			else
+			{
+				int			first_socket = NumListenSockets;
+
 				status = ListenServerPort(AF_UNSPEC, curhost,
 										  (unsigned short) PostPortNumber,
 										  NULL,
 										  ListenSockets,
 										  &NumListenSockets,
 										  MAXLISTEN);
+				MarkListenSocketsGraphQL(first_socket, NumListenSockets, false);
+			}
 
 			if (status == STATUS_OK)
 			{
@@ -1175,6 +1189,60 @@ PostmasterMain(int argc, char *argv[])
 		if (!success && elemlist != NIL)
 			ereport(FATAL,
 					(errmsg("could not create any TCP/IP sockets")));
+
+		list_free(elemlist);
+		pfree(rawstring);
+	}
+
+	if (GraphQLHTTPEnabled)
+	{
+		char	   *rawstring;
+		List	   *elemlist;
+		ListCell   *l;
+		int			success = 0;
+
+		rawstring = pstrdup(GraphQLHTTPListenAddress);
+		if (!SplitGUCList(rawstring, ',', &elemlist))
+		{
+			ereport(FATAL,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid list syntax in parameter \"%s\"",
+							"graphql.http_listen_address")));
+		}
+
+		foreach(l, elemlist)
+		{
+			char	   *curhost = (char *) lfirst(l);
+			int			first_socket = NumListenSockets;
+
+			if (strcmp(curhost, "*") == 0)
+				status = ListenServerPort(AF_UNSPEC, NULL,
+										  (unsigned short) GraphQLHTTPPort,
+										  NULL,
+										  ListenSockets,
+										  &NumListenSockets,
+										  MAXLISTEN);
+			else
+				status = ListenServerPort(AF_UNSPEC, curhost,
+										  (unsigned short) GraphQLHTTPPort,
+										  NULL,
+										  ListenSockets,
+										  &NumListenSockets,
+										  MAXLISTEN);
+
+			MarkListenSocketsGraphQL(first_socket, NumListenSockets, true);
+
+			if (status == STATUS_OK)
+				success++;
+			else
+				ereport(WARNING,
+						(errmsg("could not create GraphQL HTTP listen socket for \"%s\"",
+								curhost)));
+		}
+
+		if (!success && elemlist != NIL)
+			ereport(FATAL,
+					(errmsg("could not create any GraphQL HTTP sockets")));
 
 		list_free(elemlist);
 		pfree(rawstring);
@@ -1242,6 +1310,7 @@ PostmasterMain(int argc, char *argv[])
 		foreach(l, elemlist)
 		{
 			char	   *socketdir = (char *) lfirst(l);
+			int			first_socket = NumListenSockets;
 
 			status = ListenServerPort(AF_UNIX, NULL,
 									  (unsigned short) PostPortNumber,
@@ -1249,6 +1318,7 @@ PostmasterMain(int argc, char *argv[])
 									  ListenSockets,
 									  &NumListenSockets,
 									  MAXLISTEN);
+			MarkListenSocketsGraphQL(first_socket, NumListenSockets, false);
 
 			if (status == STATUS_OK)
 			{
@@ -1434,6 +1504,8 @@ CloseServerPorts(int status, Datum arg)
 			elog(LOG, "could not close listen socket: %m");
 	}
 	NumListenSockets = 0;
+	if (ListenSocketIsGraphQL != NULL)
+		memset(ListenSocketIsGraphQL, 0, MAXLISTEN * sizeof(bool));
 
 	/*
 	 * Next, remove any filesystem entries for Unix sockets.  To avoid race
@@ -1446,6 +1518,35 @@ CloseServerPorts(int status, Datum arg)
 	 * We don't do anything about socket lock files here; those will be
 	 * removed in a later on_proc_exit callback.
 	 */
+}
+
+static void
+MarkListenSocketsGraphQL(int first_socket, int last_socket, bool is_graphql_http)
+{
+	int			i;
+
+	if (ListenSocketIsGraphQL == NULL)
+		return;
+
+	for (i = first_socket; i < last_socket; i++)
+		ListenSocketIsGraphQL[i] = is_graphql_http;
+}
+
+static bool
+IsGraphQLListenSocket(pgsocket sock)
+{
+	int			i;
+
+	if (ListenSockets == NULL || ListenSocketIsGraphQL == NULL)
+		return false;
+
+	for (i = 0; i < NumListenSockets; i++)
+	{
+		if (ListenSockets[i] == sock)
+			return ListenSocketIsGraphQL[i];
+	}
+
+	return false;
 }
 
 /*
@@ -1711,9 +1812,10 @@ ServerLoop(void)
 			if (events[i].events & WL_SOCKET_ACCEPT)
 			{
 				ClientSocket s;
+				bool		is_graphql_http = IsGraphQLListenSocket(events[i].fd);
 
 				if (AcceptConnection(events[i].fd, &s) == STATUS_OK)
-					BackendStartup(&s);
+					BackendStartup(&s, is_graphql_http);
 
 				/* We no longer need the open socket in this process */
 				if (s.sock != PGINVALID_SOCKET)
@@ -1910,6 +2012,9 @@ ClosePostmasterPorts(bool am_syslogger)
 	}
 	NumListenSockets = 0;
 	ListenSockets = NULL;
+	if (ListenSocketIsGraphQL)
+		pfree(ListenSocketIsGraphQL);
+	ListenSocketIsGraphQL = NULL;
 #endif
 
 	/*
@@ -3555,7 +3660,7 @@ TerminateChildren(int signal)
  * StartBackgroundWorker.
  */
 static int
-BackendStartup(ClientSocket *client_sock)
+BackendStartup(ClientSocket *client_sock, bool is_graphql_http)
 {
 	PMChild    *bn = NULL;
 	pid_t		pid;
@@ -3601,6 +3706,7 @@ BackendStartup(ClientSocket *client_sock)
 
 	/* Pass down canAcceptConnections state */
 	startup_data.canAcceptConnections = cac;
+	startup_data.is_graphql_http = is_graphql_http;
 	bn->rw = NULL;
 
 	/* Hasn't asked to be notified about any bgworkers yet */

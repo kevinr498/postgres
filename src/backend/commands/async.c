@@ -536,6 +536,7 @@ typedef struct ChannelName
  * actually deal with the interrupt.
  */
 volatile sig_atomic_t notifyInterruptPending = false;
+NotifyDeliver_hook_type NotifyDeliver_hook = NULL;
 
 /* True if we've registered an on_shmem_exit cleanup */
 static bool unlistenExitRegistered = false;
@@ -3100,6 +3101,10 @@ ProcessIncomingNotify(bool flush)
 void
 NotifyMyFrontEnd(const char *channel, const char *payload, int32 srcPid)
 {
+	if (NotifyDeliver_hook != NULL &&
+		NotifyDeliver_hook(channel, payload, srcPid))
+		return;
+
 	if (whereToSendOutput == DestRemote)
 	{
 		StringInfoData buf;

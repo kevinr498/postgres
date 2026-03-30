@@ -21,6 +21,7 @@
 #include "access/xlogrecovery.h"
 #include "common/ip.h"
 #include "common/string.h"
+#include "graphql/graphql.h"
 #include "libpq/libpq.h"
 #include "libpq/libpq-be.h"
 #include "libpq/pqformat.h"
@@ -79,6 +80,9 @@ BackendMain(const void *startup_data, size_t startup_data_len)
 
 	Assert(startup_data_len == sizeof(BackendStartupData));
 	Assert(MyClientSocket != NULL);
+
+	if (bsdata->is_graphql_http)
+		GraphQLHTTPBackendMain();
 
 #ifdef EXEC_BACKEND
 

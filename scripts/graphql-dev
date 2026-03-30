@@ -2,17 +2,34 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEV_DIR="${ROOT_DIR}/.graphql-dev"
+DEV_DIR="${GRAPHQL_DEV_DIR:-${ROOT_DIR}/.graphql-dev}"
+TEMPLATE_DIR="${GRAPHQL_DEV_TEMPLATE_DIR:-${ROOT_DIR}/.graphql-dev-template}"
 RUNTIME_DIR="${DEV_DIR}/runtime"
 DATA_DIR="${DEV_DIR}/data"
 SOCK_DIR="${DEV_DIR}/socket"
 LOG_FILE="${DEV_DIR}/postgres.log"
 PID_FILE="${DATA_DIR}/postmaster.pid"
+TEMPLATE_DATA_DIR="${TEMPLATE_DIR}/data"
 
 PG_PORT="${PG_PORT:-55484}"
 GRAPHQL_HTTP_PORT="${GRAPHQL_HTTP_PORT:-8084}"
-GRAPHQL_HTTP_WORKERS="${GRAPHQL_HTTP_WORKERS:-1}"
+GRAPHQL_HTTP_WORKERS="${GRAPHQL_HTTP_WORKERS:-4}"
+GRAPHQL_HTTP_KEEPALIVE_TIMEOUT_MS="${GRAPHQL_HTTP_KEEPALIVE_TIMEOUT_MS:-}"
+GRAPHQL_HTTP_MAX_KEEPALIVE_REQUESTS="${GRAPHQL_HTTP_MAX_KEEPALIVE_REQUESTS:-}"
+GRAPHQL_HTTP_MIN_FREE_PROCS="${GRAPHQL_HTTP_MIN_FREE_PROCS:-}"
+GRAPHQL_HTTP_LOG_CONNECTIONS="${GRAPHQL_HTTP_LOG_CONNECTIONS:-}"
 GRAPHQL_HTTP_HOST="${GRAPHQL_HTTP_HOST:-127.0.0.1}"
+GRAPHQL_JWT_REQUIRE="${GRAPHQL_JWT_REQUIRE:-}"
+GRAPHQL_ADMIN_PASSWORD="${GRAPHQL_ADMIN_PASSWORD:-}"
+GRAPHQL_JWT_SECRET="${GRAPHQL_JWT_SECRET:-}"
+GRAPHQL_JWT_ISSUER="${GRAPHQL_JWT_ISSUER:-}"
+GRAPHQL_JWT_AUDIENCE="${GRAPHQL_JWT_AUDIENCE:-}"
+GRAPHQL_JWT_ROLE_CLAIM="${GRAPHQL_JWT_ROLE_CLAIM:-}"
+GRAPHQL_JWT_CLAIMS_PREFIX="${GRAPHQL_JWT_CLAIMS_PREFIX:-}"
+GRAPHQL_WEBSOCKET_IDLE_TIMEOUT_MS="${GRAPHQL_WEBSOCKET_IDLE_TIMEOUT_MS:-}"
+GRAPHQL_DEV_EPHEMERAL="${GRAPHQL_DEV_EPHEMERAL:-1}"
+DEFAULT_SEED_SQL_FILE="${ROOT_DIR}/src/backend/graphql/bench/dev_seed.sql"
+GRAPHQL_DEV_SEED_SQL_FILE="${GRAPHQL_DEV_SEED_SQL_FILE:-${DEFAULT_SEED_SQL_FILE}}"
 PGUSER_NAME="${PGUSER_NAME:-postgres}"
 PGDATABASE_NAME="${PGDATABASE_NAME:-postgres}"
 
@@ -37,6 +54,17 @@ Commands:
   status   Show current cluster status and health info
   psql     Open psql against the local dev cluster
 EOF
+}
+
+is_truthy() {
+  case "${1:-}" in
+    1|true|TRUE|yes|YES|on|ON)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 }
 
 ensure_requirements() {
@@ -86,9 +114,58 @@ psql_cmd() {
   "${RUNTIME_DIR}/bin/psql" "postgresql://${PGUSER_NAME}@${GRAPHQL_HTTP_HOST}:${PG_PORT}/${PGDATABASE_NAME}?sslmode=disable" "$@"
 }
 
-is_running() {
+seed_cluster() {
+  if [[ -z "${GRAPHQL_DEV_SEED_SQL_FILE}" ]]; then
+    return
+  fi
+
+  if [[ ! -f "${GRAPHQL_DEV_SEED_SQL_FILE}" ]]; then
+    echo "missing seed sql file: ${GRAPHQL_DEV_SEED_SQL_FILE}" >&2
+    exit 1
+  fi
+
+  psql_cmd -v ON_ERROR_STOP=1 -f "${GRAPHQL_DEV_SEED_SQL_FILE}" >/dev/null
+}
+
+init_template_cluster() {
   runtime_env
-  "${RUNTIME_DIR}/bin/pg_ctl" -D "${DATA_DIR}" status >/dev/null 2>&1
+
+  mkdir -p "${TEMPLATE_DIR}"
+  if [[ -f "${TEMPLATE_DATA_DIR}/PG_VERSION" ]]; then
+    return
+  fi
+
+  rm -rf "${TEMPLATE_DATA_DIR}"
+  PGOPTIONS="-c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap" \
+  POSTGRES_INITDB_BACKEND="${RUNTIME_DIR}/bin/postgres" \
+    "${RUNTIME_DIR}/bin/initdb" -D "${TEMPLATE_DATA_DIR}" -A trust -U "${PGUSER_NAME}" --no-locale \
+    -c shared_memory_type=mmap \
+    -c dynamic_shared_memory_type=mmap
+}
+
+clone_template_cluster() {
+  if [[ ! -f "${TEMPLATE_DATA_DIR}/PG_VERSION" ]]; then
+    echo "missing template cluster at ${TEMPLATE_DATA_DIR}" >&2
+    exit 1
+  fi
+
+  rm -rf "${DATA_DIR}"
+  cp -R "${TEMPLATE_DATA_DIR}" "${DATA_DIR}"
+}
+
+is_running() {
+  local postmaster_pid
+
+  if [[ ! -f "${PID_FILE}" ]]; then
+    return 1
+  fi
+
+  postmaster_pid="$(head -n 1 "${PID_FILE}" 2>/dev/null || true)"
+  if [[ -z "${postmaster_pid}" ]]; then
+    return 1
+  fi
+
+  kill -0 "${postmaster_pid}" >/dev/null 2>&1
 }
 
 remove_stale_pidfile() {
@@ -97,15 +174,74 @@ remove_stale_pidfile() {
   fi
 }
 
+cluster_process_pids() {
+  ps -Ao pid=,command= | awk -v backend="${RUNTIME_DIR}/bin/postgres" -v data="${DATA_DIR}" '
+    index($0, backend) && index($0, data) { print $1 }
+  '
+}
+
+cleanup_cluster_processes() {
+  local local_pids=()
+  local pid
+
+  while IFS= read -r pid; do
+    [[ -n "${pid}" ]] && local_pids+=("${pid}")
+  done < <(cluster_process_pids)
+
+  if [[ "${#local_pids[@]}" -eq 0 ]]; then
+    return
+  fi
+
+  kill -9 "${local_pids[@]}" >/dev/null 2>&1 || true
+}
+
 cluster_opts() {
-  cat <<EOF
--k ${SOCK_DIR} -p ${PG_PORT} -c listen_addresses=${GRAPHQL_HTTP_HOST} -c shared_memory_type=mmap -c dynamic_shared_memory_type=posix -c graphql.http_enabled=on -c graphql.http_port=${GRAPHQL_HTTP_PORT} -c graphql.http_database=${PGDATABASE_NAME} -c graphql.http_workers=${GRAPHQL_HTTP_WORKERS} -c graphql.http_listen_address=${GRAPHQL_HTTP_HOST}
-EOF
+  local opts
+
+  opts="-k ${SOCK_DIR} -p ${PG_PORT} -c listen_addresses=${GRAPHQL_HTTP_HOST} -c shared_memory_type=mmap -c dynamic_shared_memory_type=mmap -c graphql.http_enabled=on -c graphql.http_port=${GRAPHQL_HTTP_PORT} -c graphql.http_database=${PGDATABASE_NAME} -c graphql.http_workers=${GRAPHQL_HTTP_WORKERS} -c graphql.http_listen_address=${GRAPHQL_HTTP_HOST}"
+  if [[ -n "${GRAPHQL_HTTP_KEEPALIVE_TIMEOUT_MS}" ]]; then
+    opts="${opts} -c graphql.http_keepalive_timeout_ms=${GRAPHQL_HTTP_KEEPALIVE_TIMEOUT_MS}"
+  fi
+  if [[ -n "${GRAPHQL_HTTP_MAX_KEEPALIVE_REQUESTS}" ]]; then
+    opts="${opts} -c graphql.http_max_keepalive_requests=${GRAPHQL_HTTP_MAX_KEEPALIVE_REQUESTS}"
+  fi
+  if [[ -n "${GRAPHQL_HTTP_MIN_FREE_PROCS}" ]]; then
+    opts="${opts} -c graphql.http_min_free_procs=${GRAPHQL_HTTP_MIN_FREE_PROCS}"
+  fi
+  if [[ -n "${GRAPHQL_HTTP_LOG_CONNECTIONS}" ]]; then
+    opts="${opts} -c graphql.http_log_connections=${GRAPHQL_HTTP_LOG_CONNECTIONS}"
+  fi
+
+  if [[ -n "${GRAPHQL_JWT_REQUIRE}" ]]; then
+    opts="${opts} -c graphql.jwt_require=${GRAPHQL_JWT_REQUIRE}"
+  fi
+  if [[ -n "${GRAPHQL_ADMIN_PASSWORD}" ]]; then
+    opts="${opts} -c graphql.admin_password=${GRAPHQL_ADMIN_PASSWORD}"
+  fi
+  if [[ -n "${GRAPHQL_JWT_SECRET}" ]]; then
+    opts="${opts} -c graphql.jwt_secret=${GRAPHQL_JWT_SECRET}"
+  fi
+  if [[ -n "${GRAPHQL_JWT_ISSUER}" ]]; then
+    opts="${opts} -c graphql.jwt_issuer=${GRAPHQL_JWT_ISSUER}"
+  fi
+  if [[ -n "${GRAPHQL_JWT_AUDIENCE}" ]]; then
+    opts="${opts} -c graphql.jwt_audience=${GRAPHQL_JWT_AUDIENCE}"
+  fi
+  if [[ -n "${GRAPHQL_JWT_ROLE_CLAIM}" ]]; then
+    opts="${opts} -c graphql.jwt_role_claim=${GRAPHQL_JWT_ROLE_CLAIM}"
+  fi
+  if [[ -n "${GRAPHQL_JWT_CLAIMS_PREFIX}" ]]; then
+    opts="${opts} -c graphql.jwt_claims_prefix=${GRAPHQL_JWT_CLAIMS_PREFIX}"
+  fi
+  if [[ -n "${GRAPHQL_WEBSOCKET_IDLE_TIMEOUT_MS}" ]]; then
+    opts="${opts} -c graphql.websocket_idle_timeout_ms=${GRAPHQL_WEBSOCKET_IDLE_TIMEOUT_MS}"
+  fi
+
+  printf '%s\n' "${opts}"
 }
 
 init_cluster() {
   prepare_runtime
-  runtime_env
 
   mkdir -p "${DEV_DIR}" "${SOCK_DIR}"
   if [[ -f "${DATA_DIR}/PG_VERSION" ]]; then
@@ -113,16 +249,13 @@ init_cluster() {
     return
   fi
 
-  rm -rf "${DATA_DIR}"
-  mkdir -p "${DATA_DIR}"
-  POSTGRES_INITDB_BACKEND="${RUNTIME_DIR}/bin/postgres" \
-    "${RUNTIME_DIR}/bin/initdb" -D "${DATA_DIR}" -A trust -U "${PGUSER_NAME}" --no-locale \
-    -c shared_memory_type=mmap \
-    -c dynamic_shared_memory_type=posix
+  init_template_cluster
+  clone_template_cluster
 }
 
 start_cluster() {
   init_cluster
+  cleanup_cluster_processes
   remove_stale_pidfile
 
   if is_running; then
@@ -134,6 +267,7 @@ start_cluster() {
   : > "${LOG_FILE}"
   pg_ctl_cmd -l "${LOG_FILE}" -o "$(cluster_opts)" -w -t 30 start
   psql_cmd -At -c "select 1;" >/dev/null
+  seed_cluster
   echo "postgres ready on ${GRAPHQL_HTTP_HOST}:${PG_PORT}, graphql on http://${GRAPHQL_HTTP_HOST}:${GRAPHQL_HTTP_PORT}/postgres/graphql"
 }
 
@@ -142,7 +276,13 @@ stop_cluster() {
   runtime_env
 
   if ! is_running; then
+    cleanup_cluster_processes
     remove_stale_pidfile
+    if is_truthy "${GRAPHQL_DEV_EPHEMERAL}"; then
+      rm -rf "${DEV_DIR}"
+      echo "cluster stopped and removed"
+      return
+    fi
     echo "cluster is not running"
     return
   fi
@@ -150,7 +290,13 @@ stop_cluster() {
   if ! pg_ctl_cmd -w -t 20 stop -m fast; then
     pg_ctl_cmd -w -t 10 stop -m immediate || true
   fi
+  cleanup_cluster_processes
   remove_stale_pidfile
+  if is_truthy "${GRAPHQL_DEV_EPHEMERAL}"; then
+    rm -rf "${DEV_DIR}"
+    echo "cluster stopped and removed"
+    return
+  fi
   echo "cluster stopped"
 }
 

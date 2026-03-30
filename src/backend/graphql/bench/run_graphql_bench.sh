@@ -8,10 +8,11 @@ PGUSER="${PGUSER:-postgres}"
 GRAPHQL_URL="${GRAPHQL_URL:-http://127.0.0.1:8084/postgres/graphql}"
 CONCURRENCY="${CONCURRENCY:-16}"
 REQUESTS="${REQUESTS:-200}"
+CURL_MAX_TIME="${CURL_MAX_TIME:-10}"
 
-small_query='{"query":"query { users { id name } }"}'
-medium_query='{"query":"query { users { id name posts_collection { id title } } }"}'
-large_query='{"query":"query { users { id name posts_collection { id title comments_collection { id body } } } }"}'
+small_query='{"query":"query BenchSmall { users { id name } }"}'
+medium_query='{"query":"query BenchMedium { users { id name posts_collection { id title } } }"}'
+large_query='{"query":"query BenchLarge { users { id name posts_collection { id title comments_collection { id body } } } }"}'
 
 setup_fixture() {
   psql "postgresql://${PGUSER}@${PGHOST}:${PGPORT}/${PGDATABASE}?sslmode=disable" <<'SQL'
@@ -56,14 +57,50 @@ run_case() {
   local label="$1"
   local payload="$2"
   local tmpfile
+  local start_ns
+  local end_ns
+  local elapsed_ns
+  local elapsed_s
+  local qps
+  local ok_count
+  local err_count
 
   tmpfile="$(mktemp)"
   export GRAPHQL_URL
 
   printf '%s\n' "Benchmarking ${label}: requests=${REQUESTS} concurrency=${CONCURRENCY}"
-  time seq "${REQUESTS}" | xargs -I{} -P "${CONCURRENCY}" \
-    curl -sS -o /dev/null -H 'content-type: application/json' \
-    -X POST "${GRAPHQL_URL}" --data "${payload}" >>"${tmpfile}"
+  start_ns="$(python3 - <<'PY'
+import time
+print(time.time_ns())
+PY
+)"
+  seq "${REQUESTS}" | xargs -I{} -P "${CONCURRENCY}" \
+    sh -c '
+      if curl -sS --max-time "${0}" -o /dev/null -H "content-type: application/json" \
+        -X POST "${1}" --data "${2}"; then
+        echo ok
+      else
+        echo err
+      fi
+    ' "${CURL_MAX_TIME}" "${GRAPHQL_URL}" "${payload}" >>"${tmpfile}"
+  end_ns="$(python3 - <<'PY'
+import time
+print(time.time_ns())
+PY
+)"
+  elapsed_ns=$((end_ns - start_ns))
+  elapsed_s="$(python3 - <<PY
+elapsed_ns = ${elapsed_ns}
+requests = ${REQUESTS}
+elapsed_s = elapsed_ns / 1_000_000_000
+qps = requests / elapsed_s if elapsed_s > 0 else 0
+print(f"{elapsed_s:.3f} {qps:.2f}")
+PY
+)"
+  ok_count="$(grep -c '^ok$' "${tmpfile}" || true)"
+  err_count="$(grep -c '^err$' "${tmpfile}" || true)"
+  printf '%s\n' "  elapsed_s qps: ${elapsed_s}"
+  printf '%s\n' "  ok err: ${ok_count} ${err_count}"
   rm -f "${tmpfile}"
 }
 

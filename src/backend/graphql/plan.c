@@ -17,9 +17,23 @@
 static GraphQLOperation *find_operation(const GraphQLDocument *document,
 										const char *operation_name,
 										char **error_message);
+static GraphQLFragmentDefinition *find_fragment_definition(const GraphQLDocument *document,
+														   const char *fragment_name);
 static bool is_introspection_root_field(const char *field_name);
 static const char *find_string_argument(List *arguments, const char *name);
 static GraphQLValue *find_argument_value(List *arguments, const char *name);
+static bool selection_should_include(const GraphQLField *field,
+									 char **error_message);
+static bool directive_if_value(const GraphQLDirective *directive,
+							   bool *value,
+							   char **error_message);
+static bool type_condition_matches(const char *current_type_name,
+								   const GraphQLField *field);
+static List *expand_selection_fields(const GraphQLDocument *document,
+									 const char *current_type_name,
+									 List *fields,
+									 MemoryContext mcxt,
+									 char **error_message);
 static GraphQLTypeInfo *find_root_type(const GraphQLSchema *schema,
 									   const char *field_name);
 static GraphQLTypeInfo *find_type_by_relid(const GraphQLSchema *schema, Oid relid);
@@ -27,19 +41,26 @@ static GraphQLColumnInfo *find_column(const GraphQLTypeInfo *typeInfo,
 									  const char *field_name);
 static GraphQLRelationshipInfo *find_relationship(const GraphQLTypeInfo *typeInfo,
 												  const char *field_name);
-static GraphQLPlanNode *compile_root_field(const GraphQLSchema *schema, Oid roleid,
+static GraphQLPlanNode *compile_root_field(const GraphQLSchema *schema,
+										   const GraphQLDocument *document,
+										   Oid roleid,
 										   const GraphQLField *field,
 										   MemoryContext mcxt,
 										   char **error_message);
-static GraphQLPlanNode *compile_mutation_field(const GraphQLSchema *schema, Oid roleid,
+static GraphQLPlanNode *compile_mutation_field(const GraphQLSchema *schema,
+											   const GraphQLDocument *document,
+											   Oid roleid,
 											   const GraphQLField *field,
 											   MemoryContext mcxt,
 											   char **error_message);
-static List *compile_child_fields(const GraphQLSchema *schema, Oid roleid,
+static List *compile_child_fields(const GraphQLSchema *schema,
+								  const GraphQLDocument *document,
+								  Oid roleid,
 								  const GraphQLTypeInfo *typeInfo,
 								  List *fields,
 								  MemoryContext mcxt,
 								  char **error_message);
+static bool root_field_is_aggregate(const char *field_name, const char **base_name);
 
 GraphQLCompiledQuery *
 GraphQLCompileDocument(const GraphQLSchema *schema,
@@ -71,21 +92,52 @@ GraphQLCompileDocument(const GraphQLSchema *schema,
 
 	foreach(lc, operation->selection_set)
 	{
-		GraphQLField *field = lfirst(lc);
+		List	   *expanded_roots;
+		ListCell   *root_lc;
 		GraphQLPlanNode *node;
 
-		if (operation->type == GRAPHQL_OP_MUTATION)
-			node = compile_mutation_field(schema, roleid, field, mcxt, error_message);
-		else
-			node = compile_root_field(schema, roleid, field, mcxt, error_message);
-		if (node == NULL)
+		expanded_roots = expand_selection_fields(document,
+												 operation->type == GRAPHQL_OP_MUTATION ? "Mutation" :
+												 operation->type == GRAPHQL_OP_SUBSCRIPTION ? "Subscription" :
+												 "Query",
+												 list_make1(lfirst(lc)),
+												 mcxt,
+												 error_message);
+		if (*error_message != NULL)
 			return NULL;
-		compiled->roots = lappend(compiled->roots, node);
+
+		foreach(root_lc, expanded_roots)
+		{
+			GraphQLField *field = lfirst(root_lc);
+
+			if (operation->type == GRAPHQL_OP_MUTATION)
+				node = compile_mutation_field(schema, document, roleid, field, mcxt, error_message);
+			else
+				node = compile_root_field(schema, document, roleid, field, mcxt, error_message);
+			if (node == NULL)
+				return NULL;
+			compiled->roots = lappend(compiled->roots, node);
+		}
 	}
 
 	if (error_message != NULL)
 		*error_message = NULL;
 	return compiled;
+}
+
+static GraphQLFragmentDefinition *
+find_fragment_definition(const GraphQLDocument *document, const char *fragment_name)
+{
+	ListCell   *lc;
+
+	foreach(lc, document->fragment_definitions)
+	{
+		GraphQLFragmentDefinition *fragment = lfirst(lc);
+
+		if (fragment->name != NULL && strcmp(fragment->name, fragment_name) == 0)
+			return fragment;
+	}
+	return NULL;
 }
 
 static GraphQLOperation *
@@ -174,6 +226,153 @@ find_argument_value(List *arguments, const char *name)
 	return NULL;
 }
 
+static bool
+directive_if_value(const GraphQLDirective *directive,
+				   bool *value,
+				   char **error_message)
+{
+	GraphQLValue *if_value;
+
+	if_value = find_argument_value(directive->arguments, "if");
+	if (if_value == NULL)
+	{
+		if (error_message != NULL)
+			*error_message = psprintf("GraphQL plan error: directive @%s requires an if argument",
+									  directive->name);
+		return false;
+	}
+	if (if_value->kind != GRAPHQL_VALUE_BOOL)
+	{
+		if (error_message != NULL)
+			*error_message = psprintf("GraphQL plan error: directive @%s currently requires a literal boolean if argument",
+									  directive->name);
+		return false;
+	}
+	*value = if_value->bool_value;
+	return true;
+}
+
+static bool
+selection_should_include(const GraphQLField *field, char **error_message)
+{
+	ListCell   *lc;
+	bool		include = true;
+
+	foreach(lc, field->directives)
+	{
+		GraphQLDirective *directive = lfirst(lc);
+		bool		if_value = false;
+
+		if (strcmp(directive->name, "skip") == 0)
+		{
+			if (!directive_if_value(directive, &if_value, error_message))
+				return false;
+			if (if_value)
+				include = false;
+		}
+		else if (strcmp(directive->name, "include") == 0)
+		{
+			if (!directive_if_value(directive, &if_value, error_message))
+				return false;
+			if (!if_value)
+				include = false;
+		}
+		else
+		{
+			if (error_message != NULL)
+				*error_message = psprintf("GraphQL plan error: unsupported directive @%s",
+										  directive->name);
+			return false;
+		}
+	}
+
+	return include;
+}
+
+static bool
+type_condition_matches(const char *current_type_name, const GraphQLField *field)
+{
+	if (field->type_condition == NULL || current_type_name == NULL)
+		return true;
+	return strcmp(field->type_condition, current_type_name) == 0;
+}
+
+static List *
+expand_selection_fields(const GraphQLDocument *document,
+						 const char *current_type_name,
+						 List *fields,
+						 MemoryContext mcxt,
+						 char **error_message)
+{
+	List	   *expanded = NIL;
+	ListCell   *lc;
+
+	foreach(lc, fields)
+	{
+		GraphQLField *field = lfirst(lc);
+
+		if (!selection_should_include(field, error_message))
+		{
+			if (error_message != NULL && *error_message != NULL)
+				return NIL;
+			continue;
+		}
+		if (*error_message != NULL)
+			return NIL;
+		if (!field->is_fragment_spread && !field->is_inline_fragment)
+		{
+			expanded = lappend(expanded, field);
+			continue;
+		}
+
+		if (field->is_fragment_spread)
+		{
+			GraphQLFragmentDefinition *fragment;
+			List	   *fragment_fields;
+
+			fragment = find_fragment_definition(document, field->name);
+			if (fragment == NULL)
+			{
+				if (error_message != NULL)
+					*error_message = psprintf("GraphQL plan error: fragment \"%s\" was not found",
+											  field->name);
+				return NIL;
+			}
+			if (fragment->type_condition != NULL &&
+				current_type_name != NULL &&
+				strcmp(fragment->type_condition, current_type_name) != 0)
+				continue;
+
+			fragment_fields = expand_selection_fields(document,
+													  fragment->type_condition ? fragment->type_condition : current_type_name,
+													  fragment->selection_set,
+													  mcxt,
+													  error_message);
+			if (*error_message != NULL)
+				return NIL;
+			expanded = list_concat(expanded, fragment_fields);
+			continue;
+		}
+
+		if (!type_condition_matches(current_type_name, field))
+			continue;
+
+		if (field->selection_set != NIL)
+		{
+			List *inline_fields = expand_selection_fields(document,
+														  field->type_condition ? field->type_condition : current_type_name,
+														  field->selection_set,
+														  mcxt,
+														  error_message);
+			if (*error_message != NULL)
+				return NIL;
+			expanded = list_concat(expanded, inline_fields);
+		}
+	}
+
+	return expanded;
+}
+
 static GraphQLTypeInfo *
 find_root_type(const GraphQLSchema *schema, const char *field_name)
 {
@@ -189,6 +388,24 @@ find_root_type(const GraphQLSchema *schema, const char *field_name)
 	}
 
 	return NULL;
+}
+
+static bool
+root_field_is_aggregate(const char *field_name, const char **base_name)
+{
+	static const char *suffix = "_aggregate";
+	Size		field_len;
+	Size		suffix_len = strlen(suffix);
+
+	field_len = strlen(field_name);
+	if (field_len <= suffix_len)
+		return false;
+	if (strcmp(field_name + field_len - suffix_len, suffix) != 0)
+		return false;
+
+	if (base_name != NULL)
+		*base_name = pnstrdup(field_name, field_len - suffix_len);
+	return true;
 }
 
 static GraphQLTypeInfo *
@@ -241,13 +458,17 @@ find_relationship(const GraphQLTypeInfo *typeInfo, const char *field_name)
 }
 
 static GraphQLPlanNode *
-compile_root_field(const GraphQLSchema *schema, Oid roleid,
+compile_root_field(const GraphQLSchema *schema,
+				   const GraphQLDocument *document,
+				   Oid roleid,
 				   const GraphQLField *field,
 				   MemoryContext mcxt,
 				   char **error_message)
 {
 	GraphQLTypeInfo *typeInfo;
 	GraphQLPlanNode *node;
+	const char *aggregate_base_name = NULL;
+	bool		is_aggregate = false;
 
 	if (is_introspection_root_field(field->name))
 	{
@@ -285,7 +506,8 @@ compile_root_field(const GraphQLSchema *schema, Oid roleid,
 		return node;
 	}
 
-	typeInfo = find_root_type(schema, field->name);
+	is_aggregate = root_field_is_aggregate(field->name, &aggregate_base_name);
+	typeInfo = find_root_type(schema, is_aggregate ? aggregate_base_name : field->name);
 	if (typeInfo == NULL)
 	{
 		if (error_message != NULL)
@@ -302,19 +524,66 @@ compile_root_field(const GraphQLSchema *schema, Oid roleid,
 	}
 
 	node = MemoryContextAllocZero(mcxt, sizeof(GraphQLPlanNode));
-	node->kind = GRAPHQL_PLAN_ROOT;
+	node->kind = is_aggregate ? GRAPHQL_PLAN_AGGREGATE : GRAPHQL_PLAN_ROOT;
 	node->field_name = MemoryContextStrdup(mcxt, field->name);
 	node->response_name = MemoryContextStrdup(mcxt,
 											  field->alias ? field->alias : field->name);
 	node->relid = typeInfo->relid;
 	node->arguments = field->arguments;
 	node->mutation_where = find_argument_value(field->arguments, "where");
-	node->children = compile_child_fields(schema, roleid, typeInfo,
-										  field->selection_set, mcxt,
-										  error_message);
+	node->query_order_by = find_argument_value(field->arguments, "order_by");
+	node->query_limit = find_argument_value(field->arguments, "limit");
+	node->query_offset = find_argument_value(field->arguments, "offset");
+	if (is_aggregate)
+		node->introspection_fields = field->selection_set;
+	else
+	{
+		List *expanded_children = expand_selection_fields(document,
+														  typeInfo->graphql_name,
+														  field->selection_set,
+														  mcxt,
+														  error_message);
+		if (*error_message != NULL)
+			return NULL;
+		node->children = compile_child_fields(schema, document, roleid, typeInfo,
+											  expanded_children, mcxt,
+											  error_message);
+	}
 	if (node->children == NIL && field->selection_set != NIL && error_message != NULL &&
-		*error_message != NULL)
+		*error_message != NULL && !is_aggregate)
 		return NULL;
+	if (is_aggregate)
+	{
+		ListCell *lc;
+		bool		has_count = false;
+
+		foreach(lc, field->selection_set)
+		{
+			GraphQLField *selected = lfirst(lc);
+
+			if (strcmp(selected->name, "count") == 0)
+			{
+				if (selected->selection_set != NIL)
+				{
+					if (error_message != NULL)
+						*error_message = pstrdup("GraphQL plan error: aggregate count cannot have a selection set");
+					return NULL;
+				}
+				has_count = true;
+				continue;
+			}
+			if (error_message != NULL)
+				*error_message = psprintf("GraphQL plan error: unsupported aggregate field selection \"%s\"",
+										  selected->name);
+			return NULL;
+		}
+		if (!has_count)
+		{
+			if (error_message != NULL)
+				*error_message = pstrdup("GraphQL plan error: aggregate selection set must request count");
+			return NULL;
+		}
+	}
 	if (GraphQLPolicyHasRowFilter(typeInfo->relid, roleid))
 		node->row_filter = MemoryContextStrdup(mcxt,
 											   GraphQLPolicyGetRowFilter(typeInfo->relid, roleid));
@@ -322,7 +591,9 @@ compile_root_field(const GraphQLSchema *schema, Oid roleid,
 }
 
 static GraphQLPlanNode *
-compile_mutation_field(const GraphQLSchema *schema, Oid roleid,
+compile_mutation_field(const GraphQLSchema *schema,
+					   const GraphQLDocument *document,
+					   Oid roleid,
 					   const GraphQLField *field,
 					   MemoryContext mcxt,
 					   char **error_message)
@@ -433,8 +704,13 @@ compile_mutation_field(const GraphQLSchema *schema, Oid roleid,
 					*error_message = pstrdup("GraphQL plan error: returning requires a selection set");
 				return NULL;
 			}
-			node->children = compile_child_fields(schema, roleid, typeInfo,
-												  selected->selection_set, mcxt,
+			node->children = compile_child_fields(schema, document, roleid, typeInfo,
+												  expand_selection_fields(document,
+																		  typeInfo->graphql_name,
+																		  selected->selection_set,
+																		  mcxt,
+																		  error_message),
+												  mcxt,
 												  error_message);
 			if (node->children == NIL && error_message != NULL && *error_message != NULL)
 				return NULL;
@@ -459,7 +735,9 @@ compile_mutation_field(const GraphQLSchema *schema, Oid roleid,
 }
 
 static List *
-compile_child_fields(const GraphQLSchema *schema, Oid roleid,
+compile_child_fields(const GraphQLSchema *schema,
+					 const GraphQLDocument *document,
+					 Oid roleid,
 					 const GraphQLTypeInfo *typeInfo,
 					 List *fields,
 					 MemoryContext mcxt,
@@ -529,12 +807,21 @@ compile_child_fields(const GraphQLSchema *schema, Oid roleid,
 			memcpy(node->target_keys, relationship->target_keys,
 				   sizeof(AttrNumber) * relationship->nkeys);
 			node->arguments = field->arguments;
+			node->mutation_where = find_argument_value(field->arguments, "where");
+			node->query_order_by = find_argument_value(field->arguments, "order_by");
+			node->query_limit = find_argument_value(field->arguments, "limit");
+			node->query_offset = find_argument_value(field->arguments, "offset");
 			if (GraphQLPolicyHasRowFilter(relationship->target_relid, roleid))
 				node->row_filter = MemoryContextStrdup(mcxt,
 													   GraphQLPolicyGetRowFilter(relationship->target_relid,
 																			 roleid));
-			node->children = compile_child_fields(schema, roleid, targetType,
-												  field->selection_set, mcxt,
+			node->children = compile_child_fields(schema, document, roleid, targetType,
+												  expand_selection_fields(document,
+																		  targetType->graphql_name,
+																		  field->selection_set,
+																		  mcxt,
+																		  error_message),
+												  mcxt,
 												  error_message);
 			if (node->children == NIL && field->selection_set != NIL &&
 				error_message != NULL && *error_message != NULL)

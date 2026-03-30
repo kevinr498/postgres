@@ -872,7 +872,8 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	 * process, we use a fixed ID, otherwise we figure it out from the
 	 * authenticated user name.
 	 */
-	if (bootstrap || AmAutoVacuumWorkerProcess() || AmLogicalSlotSyncWorkerProcess())
+	if (bootstrap || AmAutoVacuumWorkerProcess() || AmLogicalSlotSyncWorkerProcess() ||
+		(flags & INIT_PG_SKIP_CLIENT_AUTH) != 0)
 	{
 		InitializeSessionUserIdStandalone();
 		am_superuser = true;
@@ -1515,6 +1516,6 @@ EmitConnectionWarnings(void)
 				 errdetail("%s", (char *) lfirst(lc_detail))));
 	}
 
-	list_free_deep(ConnectionWarningMessages);
+list_free_deep(ConnectionWarningMessages);
 	list_free_deep(ConnectionWarningDetails);
 }

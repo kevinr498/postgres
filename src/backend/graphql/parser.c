@@ -31,13 +31,17 @@ static bool peek_char(GraphQLParserState *state, char ch);
 static bool at_eof(GraphQLParserState *state);
 static char *parse_name(GraphQLParserState *state);
 static GraphQLOperation *parse_operation(GraphQLParserState *state);
+static GraphQLFragmentDefinition *parse_fragment_definition(GraphQLParserState *state);
 static List *parse_variable_definitions(GraphQLParserState *state);
 static GraphQLVariableDefinition *parse_variable_definition(GraphQLParserState *state);
 static GraphQLTypeRef *parse_type_ref(GraphQLParserState *state);
 static List *parse_selection_set(GraphQLParserState *state);
 static GraphQLField *parse_field(GraphQLParserState *state);
+static GraphQLField *parse_fragment_selection(GraphQLParserState *state);
 static List *parse_arguments(GraphQLParserState *state);
 static GraphQLArgument *parse_argument(GraphQLParserState *state);
+static List *parse_directives(GraphQLParserState *state);
+static GraphQLDirective *parse_directive(GraphQLParserState *state);
 static GraphQLValue *parse_value(GraphQLParserState *state);
 static GraphQLValue *parse_number_value(GraphQLParserState *state);
 static GraphQLValue *parse_string_value(GraphQLParserState *state);
@@ -66,10 +70,21 @@ GraphQLParseDocument(const char *query, MemoryContext mcxt, char **error_message
 	document = MemoryContextAllocZero(mcxt, sizeof(GraphQLDocument));
 	document->mcxt = mcxt;
 	document->operations = NIL;
+	document->fragment_definitions = NIL;
 
 	skip_ignored(&state);
 	while (!at_eof(&state) && state.error_message == NULL)
-		document->operations = lappend(document->operations, parse_operation(&state));
+	{
+		int save_pos = state.pos;
+		char *name = parse_name(&state);
+
+		state.pos = save_pos;
+		if (name != NULL && strcmp(name, "fragment") == 0)
+			document->fragment_definitions = lappend(document->fragment_definitions,
+													 parse_fragment_definition(&state));
+		else
+			document->operations = lappend(document->operations, parse_operation(&state));
+	}
 
 	if (state.error_message == NULL && document->operations == NIL)
 		parser_error(&state, "empty GraphQL document");
@@ -214,6 +229,36 @@ parse_operation(GraphQLParserState *state)
 	return op;
 }
 
+static GraphQLFragmentDefinition *
+parse_fragment_definition(GraphQLParserState *state)
+{
+	GraphQLFragmentDefinition *fragment;
+	char	   *keyword;
+
+	fragment = gql_palloc0(state, sizeof(GraphQLFragmentDefinition));
+	keyword = parse_name(state);
+	if (keyword == NULL)
+		return fragment;
+	if (strcmp(keyword, "fragment") != 0)
+	{
+		parser_error(state, "expected fragment definition at position %d", state->pos);
+		return fragment;
+	}
+
+	fragment->name = parse_name(state);
+	keyword = parse_name(state);
+	if (keyword == NULL || strcmp(keyword, "on") != 0)
+	{
+		parser_error(state, "expected \"on\" in fragment definition at position %d", state->pos);
+		return fragment;
+	}
+	fragment->type_condition = parse_name(state);
+	if (peek_char(state, '@'))
+		fragment->directives = parse_directives(state);
+	fragment->selection_set = parse_selection_set(state);
+	return fragment;
+}
+
 static List *
 parse_variable_definitions(GraphQLParserState *state)
 {
@@ -225,8 +270,13 @@ parse_variable_definitions(GraphQLParserState *state)
 		return NIL;
 	}
 
-	while (!at_eof(state) && !peek_char(state, ')') && state->error_message == NULL)
+	while (!at_eof(state) && state->error_message == NULL)
+	{
+		skip_ignored(state);
+		if (peek_char(state, ')'))
+			break;
 		definitions = lappend(definitions, parse_variable_definition(state));
+	}
 
 	if (!consume_char(state, ')'))
 		parser_error(state, "expected ')' at position %d", state->pos);
@@ -300,8 +350,19 @@ parse_selection_set(GraphQLParserState *state)
 		return NIL;
 	}
 
-	while (!at_eof(state) && !peek_char(state, '}') && state->error_message == NULL)
-		fields = lappend(fields, parse_field(state));
+	while (!at_eof(state) && state->error_message == NULL)
+	{
+		skip_ignored(state);
+		if (peek_char(state, '}'))
+			break;
+		if (state->pos + 2 < state->length &&
+			state->input[state->pos] == '.' &&
+			state->input[state->pos + 1] == '.' &&
+			state->input[state->pos + 2] == '.')
+			fields = lappend(fields, parse_fragment_selection(state));
+		else
+			fields = lappend(fields, parse_field(state));
+	}
 
 	if (!consume_char(state, '}'))
 		parser_error(state, "expected '}' at position %d", state->pos);
@@ -332,10 +393,51 @@ parse_field(GraphQLParserState *state)
 
 	if (peek_char(state, '('))
 		field->arguments = parse_arguments(state);
+	if (peek_char(state, '@'))
+		field->directives = parse_directives(state);
 
 	if (peek_char(state, '{'))
 		field->selection_set = parse_selection_set(state);
 
+	return field;
+}
+
+static GraphQLField *
+parse_fragment_selection(GraphQLParserState *state)
+{
+	GraphQLField *field;
+	char	   *name;
+
+	field = gql_palloc0(state, sizeof(GraphQLField));
+	field->location = state->pos;
+
+	if (!(state->pos + 2 < state->length &&
+		  state->input[state->pos] == '.' &&
+		  state->input[state->pos + 1] == '.' &&
+		  state->input[state->pos + 2] == '.'))
+	{
+		parser_error(state, "expected fragment spread at position %d", state->pos);
+		return field;
+	}
+	state->pos += 3;
+	skip_ignored(state);
+
+	name = parse_name(state);
+	if (name != NULL && strcmp(name, "on") == 0)
+	{
+		field->is_inline_fragment = true;
+		field->type_condition = parse_name(state);
+	}
+	else
+	{
+		field->is_fragment_spread = true;
+		field->name = name;
+	}
+
+	if (peek_char(state, '@'))
+		field->directives = parse_directives(state);
+	if (field->is_inline_fragment)
+		field->selection_set = parse_selection_set(state);
 	return field;
 }
 
@@ -350,8 +452,13 @@ parse_arguments(GraphQLParserState *state)
 		return NIL;
 	}
 
-	while (!at_eof(state) && !peek_char(state, ')') && state->error_message == NULL)
+	while (!at_eof(state) && state->error_message == NULL)
+	{
+		skip_ignored(state);
+		if (peek_char(state, ')'))
+			break;
 		args = lappend(args, parse_argument(state));
+	}
 
 	if (!consume_char(state, ')'))
 		parser_error(state, "expected ')' at position %d", state->pos);
@@ -373,6 +480,33 @@ parse_argument(GraphQLParserState *state)
 	}
 	arg->value = parse_value(state);
 	return arg;
+}
+
+static List *
+parse_directives(GraphQLParserState *state)
+{
+	List	   *directives = NIL;
+
+	while (peek_char(state, '@') && state->error_message == NULL)
+		directives = lappend(directives, parse_directive(state));
+	return directives;
+}
+
+static GraphQLDirective *
+parse_directive(GraphQLParserState *state)
+{
+	GraphQLDirective *directive;
+
+	directive = gql_palloc0(state, sizeof(GraphQLDirective));
+	if (!consume_char(state, '@'))
+	{
+		parser_error(state, "expected '@' at position %d", state->pos);
+		return directive;
+	}
+	directive->name = parse_name(state);
+	if (peek_char(state, '('))
+		directive->arguments = parse_arguments(state);
+	return directive;
 }
 
 static GraphQLValue *
@@ -565,8 +699,13 @@ parse_list_value(GraphQLParserState *state)
 		return value;
 	}
 
-	while (!at_eof(state) && !peek_char(state, ']') && state->error_message == NULL)
+	while (!at_eof(state) && state->error_message == NULL)
+	{
+		skip_ignored(state);
+		if (peek_char(state, ']'))
+			break;
 		value->items = lappend(value->items, parse_value(state));
+	}
 
 	if (!consume_char(state, ']'))
 		parser_error(state, "expected ']' at position %d", state->pos);
@@ -589,8 +728,13 @@ parse_object_value(GraphQLParserState *state)
 		return value;
 	}
 
-	while (!at_eof(state) && !peek_char(state, '}') && state->error_message == NULL)
+	while (!at_eof(state) && state->error_message == NULL)
+	{
+		skip_ignored(state);
+		if (peek_char(state, '}'))
+			break;
 		value->items = lappend(value->items, parse_object_field(state));
+	}
 
 	if (!consume_char(state, '}'))
 		parser_error(state, "expected '}' at position %d", state->pos);

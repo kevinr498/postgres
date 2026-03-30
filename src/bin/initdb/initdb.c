@@ -223,8 +223,13 @@ static bool authwarning = false;
  * but here it is more convenient to pass it as an environment variable
  * (no quoting to worry about).
  */
+#ifdef __APPLE__
+static const char *const boot_options = "-F -c log_checkpoints=false -c shared_memory_type=mmap -c dynamic_shared_memory_type=posix";
+static const char *const backend_options = "--single -F -O -j -c search_path=pg_catalog -c exit_on_error=true -c log_checkpoints=false -c shared_memory_type=mmap -c dynamic_shared_memory_type=posix";
+#else
 static const char *const boot_options = "-F -c log_checkpoints=false";
 static const char *const backend_options = "--single -F -O -j -c search_path=pg_catalog -c exit_on_error=true -c log_checkpoints=false";
+#endif
 static const char *const initdb_backend_env = "POSTGRES_INITDB_BACKEND";
 
 /* Additional switches to pass to backend (either boot or standalone) */
@@ -2695,8 +2700,8 @@ setup_bin_paths(const char *argv0)
 	{
 		strlcpy(backend_exec, backend_override, MAXPGPATH);
 		canonicalize_path(backend_exec);
-		if (validate_exec(backend_exec) != 0)
-			pg_fatal("backend override \"%s\" from %s is not an executable server binary",
+		if (access(backend_exec, X_OK) != 0)
+			pg_fatal("backend override \"%s\" from %s is not executable: %m",
 					 backend_exec, initdb_backend_env);
 	}
 	else if ((ret = find_other_exec(argv0, "postgres", PG_BACKEND_VERSIONSTR,

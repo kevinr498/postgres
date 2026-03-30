@@ -21,6 +21,8 @@
 #include "catalog/pg_enum.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
+#include "commands/comment.h"
+#include "parser/parse_expr.h"
 #include "utils/catcache.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -62,6 +64,8 @@ static void AddInputObjectField(GraphQLInputObjectInfo *inputObject,
 								AttrNumber attnum,
 								const char *field_name,
 								const char *graphql_type_name,
+								const char *description,
+								const char *default_value,
 								bool not_null,
 								bool is_list);
 static bool ForeignKeyIsUnique(Relation constraintRel, Oid relid,
@@ -73,6 +77,27 @@ static char *MakeOutboundRelationshipName(MemoryContext mcxt, Oid constraintId,
 										  Oid targetRelid);
 static char *MakeInboundRelationshipName(MemoryContext mcxt, Oid sourceRelid,
 										 bool isArray);
+static char *CopyComment(MemoryContext mcxt, Oid oid, Oid classoid, int32 subid);
+static char *BuildRelationDescription(MemoryContext mcxt, const char *schema_name,
+									  const char *relation_name);
+static char *BuildColumnDescription(MemoryContext mcxt, const char *schema_name,
+									const char *relation_name,
+									const char *column_name);
+static char *BuildRelationshipDescription(MemoryContext mcxt,
+										  const char *field_name,
+										  const char *source_name,
+										  const char *target_name,
+										  bool is_array,
+										  bool is_inbound);
+static char *BuildInputObjectDescription(MemoryContext mcxt,
+										 const char *graphql_name,
+										 GraphQLInputObjectKind kind);
+static char *BuildInputFieldDescription(MemoryContext mcxt,
+										const char *field_name,
+										GraphQLInputObjectKind kind,
+										const char *type_name);
+static char *GetColumnDefaultExpression(MemoryContext mcxt, Relation rel,
+										AttrNumber attnum);
 
 GraphQLSchema *
 GetGraphQLSchemaSnapshot(Oid roleid)
@@ -192,6 +217,12 @@ BuildTypeInfo(GraphQLSchema *schema, Relation rel, Oid roleid)
 	typeInfo->schema_name = pstrdup(get_namespace_name(typeInfo->namespace_id));
 	typeInfo->relation_name = pstrdup(RelationGetRelationName(rel));
 	typeInfo->graphql_name = pstrdup(RelationGetRelationName(rel));
+	typeInfo->description = CopyComment(schema->mcxt, typeInfo->relid,
+										RelationRelationId, 0);
+	if (typeInfo->description == NULL)
+		typeInfo->description = BuildRelationDescription(schema->mcxt,
+														 typeInfo->schema_name,
+														 typeInfo->relation_name);
 	typeInfo->selectable = perms.selectable;
 	typeInfo->insertable = perms.insertable;
 	typeInfo->updatable = perms.updatable;
@@ -240,6 +271,16 @@ BuildTypeInfo(GraphQLSchema *schema, Relation rel, Oid roleid)
 		columnInfo->graphql_input_type_name = pstrdup(namedType->graphql_input_name);
 		if (!OidIsValid(columnInfo->element_type_id))
 			columnInfo->element_type_id = namedType->element_type_id;
+		columnInfo->description = CopyComment(schema->mcxt, typeInfo->relid,
+											  RelationRelationId,
+											  columnInfo->attnum);
+		if (columnInfo->description == NULL)
+			columnInfo->description = BuildColumnDescription(schema->mcxt,
+															 typeInfo->schema_name,
+															 typeInfo->relation_name,
+															 columnInfo->column_name);
+		columnInfo->default_value = GetColumnDefaultExpression(schema->mcxt, rel,
+															   columnInfo->attnum);
 		columnInfo->not_null = attr->attnotnull;
 		columnInfo->selectable = selectable;
 		columnInfo->insertable = insertable;
@@ -326,6 +367,7 @@ BuildNamedTypeInfo(GraphQLSchema *schema, Oid typeid)
 															 elementTypeId,
 															 typeInfo->mapping_kind,
 															 pgName);
+	typeInfo->description = CopyComment(schema->mcxt, typeid, TypeRelationId, 0);
 
 	if (typeInfo->mapping_kind == GRAPHQL_TYPE_ENUM)
 		typeInfo->enum_values = LoadEnumValues(schema->mcxt, baseTypeId);
@@ -357,6 +399,7 @@ LoadEnumValues(MemoryContext mcxt, Oid enumTypeId)
 
 		valueInfo = palloc0(sizeof(GraphQLEnumValueInfo));
 		valueInfo->label = MakeGraphQLSafeName(mcxt, NameStr(enumForm->enumlabel));
+		valueInfo->description = psprintf("Enum value %s.", valueInfo->label);
 		values = lappend(values, valueInfo);
 	}
 
@@ -538,6 +581,7 @@ EnsureNamedEnumType(GraphQLSchema *schema,
 	typeInfo->pg_name = pstrdup(graphql_name);
 	typeInfo->graphql_name = pstrdup(graphql_name);
 	typeInfo->graphql_input_name = pstrdup(graphql_input_name);
+	typeInfo->description = psprintf("Built-in GraphQL enum %s.", graphql_name);
 	typeInfo->enum_values = NIL;
 
 	for (i = 0; i < nvalues; i++)
@@ -545,6 +589,7 @@ EnsureNamedEnumType(GraphQLSchema *schema,
 		GraphQLEnumValueInfo *valueInfo = palloc0(sizeof(GraphQLEnumValueInfo));
 
 		valueInfo->label = pstrdup(values[i]);
+		valueInfo->description = psprintf("Enum value %s.", values[i]);
 		typeInfo->enum_values = lappend(typeInfo->enum_values, valueInfo);
 	}
 
@@ -564,21 +609,33 @@ BuildInputObjects(GraphQLSchema *schema, GraphQLTypeInfo *typeInfo)
 	filterInput->relid = typeInfo->relid;
 	filterInput->kind = GRAPHQL_INPUT_FILTER;
 	filterInput->graphql_name = pstrdup(typeInfo->filter_input_name);
+	filterInput->description = BuildInputObjectDescription(schema->mcxt,
+														   filterInput->graphql_name,
+														   filterInput->kind);
 
 	insertInput = palloc0(sizeof(GraphQLInputObjectInfo));
 	insertInput->relid = typeInfo->relid;
 	insertInput->kind = GRAPHQL_INPUT_INSERT;
 	insertInput->graphql_name = pstrdup(typeInfo->insert_input_name);
+	insertInput->description = BuildInputObjectDescription(schema->mcxt,
+														   insertInput->graphql_name,
+														   insertInput->kind);
 
 	updateInput = palloc0(sizeof(GraphQLInputObjectInfo));
 	updateInput->relid = typeInfo->relid;
 	updateInput->kind = GRAPHQL_INPUT_UPDATE;
 	updateInput->graphql_name = pstrdup(typeInfo->update_input_name);
+	updateInput->description = BuildInputObjectDescription(schema->mcxt,
+														   updateInput->graphql_name,
+														   updateInput->kind);
 
 	orderByInput = palloc0(sizeof(GraphQLInputObjectInfo));
 	orderByInput->relid = typeInfo->relid;
 	orderByInput->kind = GRAPHQL_INPUT_ORDER_BY;
 	orderByInput->graphql_name = pstrdup(typeInfo->order_by_input_name);
+	orderByInput->description = BuildInputObjectDescription(schema->mcxt,
+															orderByInput->graphql_name,
+															orderByInput->kind);
 
 	foreach(lc, typeInfo->columns)
 	{
@@ -589,11 +646,21 @@ BuildInputObjects(GraphQLSchema *schema, GraphQLTypeInfo *typeInfo)
 			AddInputObjectField(filterInput, schema->mcxt, columnInfo->attnum,
 								columnInfo->graphql_name,
 								columnInfo->graphql_input_type_name,
+								BuildInputFieldDescription(schema->mcxt,
+															columnInfo->graphql_name,
+															GRAPHQL_INPUT_FILTER,
+															columnInfo->graphql_input_type_name),
+								NULL,
 								false,
 								columnInfo->mapping_kind == GRAPHQL_TYPE_ARRAY);
 			AddInputObjectField(orderByInput, schema->mcxt, columnInfo->attnum,
 								columnInfo->graphql_name,
 								"OrderDirection",
+								BuildInputFieldDescription(schema->mcxt,
+															columnInfo->graphql_name,
+															GRAPHQL_INPUT_ORDER_BY,
+															"OrderDirection"),
+								NULL,
 								false,
 								false);
 		}
@@ -601,12 +668,16 @@ BuildInputObjects(GraphQLSchema *schema, GraphQLTypeInfo *typeInfo)
 			AddInputObjectField(insertInput, schema->mcxt, columnInfo->attnum,
 								columnInfo->graphql_name,
 								columnInfo->graphql_input_type_name,
+								columnInfo->description,
+								columnInfo->default_value,
 								columnInfo->not_null,
 								columnInfo->mapping_kind == GRAPHQL_TYPE_ARRAY);
 		if (columnInfo->updatable)
 			AddInputObjectField(updateInput, schema->mcxt, columnInfo->attnum,
 								columnInfo->graphql_name,
 								columnInfo->graphql_input_type_name,
+								columnInfo->description,
+								NULL,
 								false,
 								columnInfo->mapping_kind == GRAPHQL_TYPE_ARRAY);
 	}
@@ -623,6 +694,8 @@ AddInputObjectField(GraphQLInputObjectInfo *inputObject,
 					AttrNumber attnum,
 					const char *field_name,
 					const char *graphql_type_name,
+					const char *description,
+					const char *default_value,
 					bool not_null,
 					bool is_list)
 {
@@ -632,6 +705,8 @@ AddInputObjectField(GraphQLInputObjectInfo *inputObject,
 	fieldInfo->attnum = attnum;
 	fieldInfo->field_name = MemoryContextStrdup(mcxt, field_name);
 	fieldInfo->graphql_type_name = MemoryContextStrdup(mcxt, graphql_type_name);
+	fieldInfo->description = description != NULL ? MemoryContextStrdup(mcxt, description) : NULL;
+	fieldInfo->default_value = default_value != NULL ? MemoryContextStrdup(mcxt, default_value) : NULL;
 	fieldInfo->not_null = not_null;
 	fieldInfo->is_list = is_list;
 	inputObject->fields = lappend(inputObject->fields, fieldInfo);
@@ -680,6 +755,12 @@ BuildRelationships(GraphQLSchema *schema)
 		outbound->field_name = MakeOutboundRelationshipName(schema->mcxt,
 															conForm->oid,
 															conForm->confrelid);
+		outbound->description = BuildRelationshipDescription(schema->mcxt,
+															 outbound->field_name,
+															 sourceType->graphql_name,
+															 targetType->graphql_name,
+															 false,
+															 false);
 		outbound->is_array = false;
 		outbound->is_inbound = false;
 		outbound->is_one_to_one = isUnique;
@@ -695,6 +776,12 @@ BuildRelationships(GraphQLSchema *schema)
 		inbound->field_name = MakeInboundRelationshipName(schema->mcxt,
 														  conForm->conrelid,
 														  !isUnique);
+		inbound->description = BuildRelationshipDescription(schema->mcxt,
+															inbound->field_name,
+															targetType->graphql_name,
+															sourceType->graphql_name,
+															!isUnique,
+															true);
 		inbound->is_array = !isUnique;
 		inbound->is_inbound = true;
 		inbound->is_one_to_one = isUnique;
@@ -827,4 +914,163 @@ MakeInboundRelationshipName(MemoryContext mcxt, Oid sourceRelid, bool isArray)
 	MemoryContextSwitchTo(oldcxt);
 
 	return result;
+}
+
+static char *
+CopyComment(MemoryContext mcxt, Oid oid, Oid classoid, int32 subid)
+{
+	char	   *comment;
+	MemoryContext oldcxt;
+
+	comment = GetComment(oid, classoid, subid);
+	if (comment == NULL)
+		return NULL;
+
+	oldcxt = MemoryContextSwitchTo(mcxt);
+	comment = pstrdup(comment);
+	MemoryContextSwitchTo(oldcxt);
+	return comment;
+}
+
+static char *
+BuildRelationDescription(MemoryContext mcxt, const char *schema_name,
+						 const char *relation_name)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(mcxt);
+	char	   *result = psprintf("Table %s.%s exposed as GraphQL type %s.",
+									schema_name, relation_name, relation_name);
+	MemoryContextSwitchTo(oldcxt);
+	return result;
+}
+
+static char *
+BuildColumnDescription(MemoryContext mcxt, const char *schema_name,
+					   const char *relation_name, const char *column_name)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(mcxt);
+	char	   *result = psprintf("Column %s.%s.%s.", schema_name,
+									relation_name, column_name);
+	MemoryContextSwitchTo(oldcxt);
+	return result;
+}
+
+static char *
+BuildRelationshipDescription(MemoryContext mcxt,
+							 const char *field_name,
+							 const char *source_name,
+							 const char *target_name,
+							 bool is_array,
+							 bool is_inbound)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(mcxt);
+	char	   *result;
+
+	if (is_inbound)
+		result = psprintf("Relationship field %s from %s to referencing %s row%s.",
+						  field_name, source_name, target_name,
+						  is_array ? "s" : "");
+	else
+		result = psprintf("Relationship field %s from %s to %s.",
+						  field_name, source_name, target_name);
+	MemoryContextSwitchTo(oldcxt);
+	return result;
+}
+
+static char *
+BuildInputObjectDescription(MemoryContext mcxt,
+							const char *graphql_name,
+							GraphQLInputObjectKind kind)
+{
+	const char *kind_name;
+	MemoryContext oldcxt = MemoryContextSwitchTo(mcxt);
+	char	   *result;
+
+	switch (kind)
+	{
+		case GRAPHQL_INPUT_FILTER:
+			kind_name = "filter";
+			break;
+		case GRAPHQL_INPUT_INSERT:
+			kind_name = "insert";
+			break;
+		case GRAPHQL_INPUT_UPDATE:
+			kind_name = "update";
+			break;
+		case GRAPHQL_INPUT_ORDER_BY:
+			kind_name = "order-by";
+			break;
+		default:
+			kind_name = "input";
+			break;
+	}
+
+	result = psprintf("GraphQL %s input object %s.", kind_name, graphql_name);
+	MemoryContextSwitchTo(oldcxt);
+	return result;
+}
+
+static char *
+BuildInputFieldDescription(MemoryContext mcxt,
+						   const char *field_name,
+						   GraphQLInputObjectKind kind,
+						   const char *type_name)
+{
+	const char *kind_name;
+	MemoryContext oldcxt = MemoryContextSwitchTo(mcxt);
+	char	   *result;
+
+	switch (kind)
+	{
+		case GRAPHQL_INPUT_FILTER:
+			kind_name = "filter";
+			break;
+		case GRAPHQL_INPUT_INSERT:
+			kind_name = "insert";
+			break;
+		case GRAPHQL_INPUT_UPDATE:
+			kind_name = "update";
+			break;
+		case GRAPHQL_INPUT_ORDER_BY:
+			kind_name = "order-by";
+			break;
+		default:
+			kind_name = "input";
+			break;
+	}
+
+	result = psprintf("%s field %s of type %s.", kind_name, field_name, type_name);
+	MemoryContextSwitchTo(oldcxt);
+	return result;
+}
+
+static char *
+GetColumnDefaultExpression(MemoryContext mcxt, Relation rel, AttrNumber attnum)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	MemoryContext oldcxt;
+	int			i;
+
+	if (tupdesc->constr == NULL || tupdesc->constr->num_defval <= 0)
+		return NULL;
+
+	for (i = 0; i < tupdesc->constr->num_defval; i++)
+	{
+		AttrDefault *defval = &tupdesc->constr->defval[i];
+
+		if (defval->adnum != attnum)
+			continue;
+
+		oldcxt = MemoryContextSwitchTo(mcxt);
+		{
+			Datum expr = DirectFunctionCall2(pg_get_expr,
+											 CStringGetTextDatum(defval->adbin),
+											 ObjectIdGetDatum(RelationGetRelid(rel)));
+			char *result = TextDatumGetCString(expr);
+
+			MemoryContextSwitchTo(oldcxt);
+			return result;
+		}
+	}
+
+	return NULL;
 }

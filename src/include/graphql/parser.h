@@ -44,6 +44,12 @@ typedef struct GraphQLArgument
 	GraphQLValue *value;
 } GraphQLArgument;
 
+typedef struct GraphQLDirective
+{
+	char	   *name;
+	List	   *arguments;		/* GraphQLArgument */
+} GraphQLDirective;
+
 typedef struct GraphQLObjectField
 {
 	char	   *name;
@@ -81,9 +87,21 @@ typedef struct GraphQLField
 	char	   *name;
 	char	   *alias;
 	List	   *arguments;		/* GraphQLArgument */
+	List	   *directives;		/* GraphQLDirective */
 	List	   *selection_set;	/* GraphQLField */
+	char	   *type_condition;
+	bool		is_fragment_spread;
+	bool		is_inline_fragment;
 	int			location;
 } GraphQLField;
+
+typedef struct GraphQLFragmentDefinition
+{
+	char	   *name;
+	char	   *type_condition;
+	List	   *directives;		/* GraphQLDirective */
+	List	   *selection_set;	/* GraphQLField */
+} GraphQLFragmentDefinition;
 
 typedef struct GraphQLOperation
 {
@@ -97,6 +115,7 @@ typedef struct GraphQLDocument
 {
 	MemoryContext mcxt;
 	List	   *operations;		/* GraphQLOperation */
+	List	   *fragment_definitions;	/* GraphQLFragmentDefinition */
 } GraphQLDocument;
 
 extern GraphQLDocument *GraphQLParseDocument(const char *query,

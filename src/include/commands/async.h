@@ -18,6 +18,10 @@
 extern PGDLLIMPORT bool Trace_notify;
 extern PGDLLIMPORT int max_notify_queue_pages;
 extern PGDLLIMPORT volatile sig_atomic_t notifyInterruptPending;
+typedef bool (*NotifyDeliver_hook_type) (const char *channel,
+										 const char *payload,
+										 int32 srcPid);
+extern PGDLLIMPORT NotifyDeliver_hook_type NotifyDeliver_hook;
 
 extern Size AsyncShmemSize(void);
 extern void AsyncShmemInit(void);

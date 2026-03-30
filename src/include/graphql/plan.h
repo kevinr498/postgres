@@ -25,6 +25,7 @@ typedef enum GraphQLPlanNodeKind
 	GRAPHQL_PLAN_MUTATION_INSERT,
 	GRAPHQL_PLAN_MUTATION_UPDATE,
 	GRAPHQL_PLAN_MUTATION_DELETE,
+	GRAPHQL_PLAN_AGGREGATE,
 	GRAPHQL_PLAN_INTROSPECTION_SCHEMA,
 	GRAPHQL_PLAN_INTROSPECTION_TYPE
 } GraphQLPlanNodeKind;
@@ -48,6 +49,9 @@ typedef struct GraphQLPlanNode
 	GraphQLValue *mutation_objects;
 	GraphQLValue *mutation_where;
 	GraphQLValue *mutation_set;
+	GraphQLValue *query_order_by;
+	GraphQLValue *query_limit;
+	GraphQLValue *query_offset;
 	bool		mutation_return_affected_rows;
 } GraphQLPlanNode;
 
